@@ -1,6 +1,7 @@
 local Packages = script.Parent.Parent
 local SignalsScheduler = require(Packages.SignalsScheduler)
 local SignalsEffectCleanup = require(Packages.SignalsFlags).SignalsEffectCleanup
+local SignalsCompactSignal = require(Packages.SignalsFlags).SignalsCompactSignal
 local flush = SignalsScheduler.flush
 local schedule = SignalsScheduler.schedule
 
@@ -310,6 +311,153 @@ local function createSignal<T>(
 	return getter, setter
 end
 
+--[[
+	createSignal with the same behavior and a smaller footprint, for code that holds
+	many signals (an entity cache keeps two per item). Its state lives in one array
+	shared by the getter and setter, instead of six closures over separate locals,
+	and the observer set and `source` closure are created when something first
+	subscribes, which many signals never see.
+]]
+local INITIALIZED = 1
+local VALUE = 2
+local VERSION = 3
+local OBSERVERS = 4
+local INITIAL = 5
+local EQUALS = 6
+local SOURCE = 7
+local OPTIONS = 8
+local DEBUG_STATE = 9
+
+local function ensureCompactInitialized(state: { any })
+	if not state[INITIALIZED] then
+		state[INITIALIZED] = true
+		local initial = state[INITIAL]
+		state[VALUE] = if typeof(initial) == "function" then callUserSpace(initial) else initial
+		state[INITIAL] = nil
+		state[VERSION] = os.clock()
+		local debugState = state[DEBUG_STATE]
+		if debugState then
+			state[OBSERVERS] = createWeakSet({})
+			debugState.version = state[VERSION]
+			debugState.value = state[VALUE]
+			debugState.observers = state[OBSERVERS]
+		end
+	end
+end
+
+local function compactObservers(state: { any }): set<observer>
+	local observers = state[OBSERVERS]
+	if observers == nil then
+		observers = createWeakSet({})
+		state[OBSERVERS] = observers
+	end
+	return observers
+end
+
+local function compactSource(state: { any }): source
+	local existing = state[SOURCE]
+	if existing then
+		return existing
+	end
+	local function source(childObserver: observer?, delete: true?)
+		if childObserver ~= nil then
+			if delete then
+				local observers = state[OBSERVERS]
+				if observers then
+					observers[childObserver] = nil
+				end
+			else
+				compactObservers(state)[childObserver] = true
+			end
+			return 0
+		else
+			return state[VERSION]
+		end
+	end
+	state[SOURCE] = source
+	return source
+end
+
+-- A separate function so reportScopelessRead finds the caller at the same stack depth as createSignal's
+local function connectCompactToScope(state: { any }, requestor: scope | false | nil)
+	if requestor then
+		local childObserver = requestor(compactSource(state))
+		if childObserver ~= nil then
+			compactObservers(state)[childObserver] = true
+		end
+	elseif requestor == nil and warnScopelessReads and activeEvaluationDepth > 0 then
+		reportScopelessRead()
+	end
+end
+
+local function notifyCompactObservers(state: { any })
+	local observers = state[OBSERVERS]
+	local count = 0
+	if observers then
+		for childObserver in observers do
+			childObserver()
+			count += 1
+		end
+		table.clear(observers)
+	end
+	if hooksInstalled then
+		onSignalNotify(count)
+	end
+end
+
+local function createCompactSignal<T>(
+	initial: (() -> T) | T,
+	equals: equals<T>?,
+	debugName: string?,
+	options: SignalOptions?
+): (getter<T>, setter<T>)
+	local debugState: any = if showInternals then { name = debugName, version = 0, value = initial } else nil
+	local state: { any } = {
+		false,
+		nil,
+		0,
+		nil,
+		initial,
+		if equals ~= nil then equals else defaultEquals,
+		nil,
+		options,
+		debugState,
+	}
+
+	local function getter(requestor: scope | false | nil): T
+		ensureCompactInitialized(state)
+		connectCompactToScope(state, requestor)
+		return state[VALUE]
+	end
+
+	local function setter(update: update<T>)
+		ensureCompactInitialized(state)
+		local value = state[VALUE]
+		local newValue = if typeof(update) == "function" then callUserSpace(update, value) else update
+		if not callUserSpace(state[EQUALS], value, newValue) then
+			if hooksInstalled then
+				onSignalSet()
+			end
+			state[VALUE] = newValue
+			state[VERSION] = os.clock()
+			if debugState then
+				debugState.version = state[VERSION]
+				debugState.value = newValue
+			end
+			notifyCompactObservers(state)
+			local signalOptions = state[OPTIONS]
+			if signalOptions == nil or signalOptions.flushOnSet ~= false then
+				flush()
+			end
+		end
+	end
+
+	if debugState then
+		debugStates[getter] = debugState
+	end
+	return getter, setter
+end
+
 local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, debugName: string?): getter<T>
 	local isInitialized = false
 	local isStale = false
@@ -596,7 +744,7 @@ local function createEffect(
 end
 
 return {
-	createSignal = createSignal,
+	createSignal = (if SignalsCompactSignal then createCompactSignal else createSignal) :: typeof(createSignal),
 	createComputed = createComputed,
 	createEffect = createEffect,
 

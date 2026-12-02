@@ -1,7 +1,4 @@
 local Signals = require(script.Parent.Parent.Signals)
-local createExplicitSignal = Signals.createSignal
-local createExplicitComputed = Signals.createComputed
-local createExplicitEffect = Signals.createEffect
 
 export type getter<T> = (false | nil) -> T
 export type setter<T> = Signals.setter<T>
@@ -43,21 +40,21 @@ local function createImplicitGetter<T>(getter: Signals.getter<T>): getter<T>
 end
 
 local function createSignal<T>(initial: (() -> T) | T, equals: equals<T>?): (getter<T>, setter<T>)
-	local getter, setter = createExplicitSignal(initial, equals)
+	local getter, setter = Signals.createSignal(initial, equals)
 	local implicitGetter = createImplicitGetter(getter)
 	return implicitGetter, setter
 end
 
 local function createComputed<T>(computed: () -> T, equals: equals<T>?): getter<T>
 	local implicitComputed = createImplicitScopeFn(computed)
-	local getter = createExplicitComputed(implicitComputed, equals)
+	local getter = Signals.createComputed(implicitComputed, equals)
 	local implicitGetter = createImplicitGetter(getter)
 	return implicitGetter
 end
 
 local function createEffect(effect: () -> ()): dispose
 	local implicitEffect = createImplicitScopeFn(effect)
-	return createExplicitEffect(implicitEffect)
+	return Signals.createEffect(implicitEffect)
 end
 
 return {

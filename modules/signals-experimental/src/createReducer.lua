@@ -1,6 +1,5 @@
 local Packages = script.Parent.Parent
 local Signals = require(Packages.Signals)
-local createComputed = Signals.createComputed
 
 type getter<T> = Signals.getter<T>
 type scope = Signals.scope
@@ -16,7 +15,7 @@ local function createReducer<T>(reducer: (scope, previous: T) -> T, initial: (()
 		end
 	end
 
-	return createComputed(function(scope)
+	return Signals.createComputed(function(scope)
 		ensureInitialized()
 		state = reducer(scope, state)
 		return state

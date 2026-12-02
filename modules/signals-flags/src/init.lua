@@ -10,7 +10,14 @@ end, function()
 	return true
 end)
 
+local _, SignalsSetupTimeConfiguration = xpcall(function()
+	return game:DefineFastFlag("SignalsSetupTimeConfiguration", false)
+end, function()
+	return true
+end)
+
 return {
+	SignalsSetupTimeConfiguration = SignalsSetupTimeConfiguration,
 	SignalsSchedulerResetStateAfterErrors = SignalsSchedulerResetStateAfterErrors,
 	SignalsEffectCleanup = SignalsEffectCleanup,
 }

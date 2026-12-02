@@ -10,11 +10,13 @@ export type dispose = Signals.dispose
 
 export type scope = Signals.scope
 
-return {
-	createSignal = Signals.createSignal,
-	createComputed = Signals.createComputed,
-	createEffect = Signals.createEffect,
+export type SignalOptions = Signals.SignalOptions
+export type EffectOptions = Signals.EffectOptions
+export type Config = Signals.Config
+export type Hooks = Signals.Hooks
+export type Scheduler = Signals.Scheduler
 
-	onDisposed = SignalsExperimental.onDisposed,
-	batch = SignalsExperimental.batch,
-}
+local exports = Signals :: typeof(Signals) & { onDisposed: typeof(SignalsExperimental.onDisposed) }
+exports.onDisposed = SignalsExperimental.onDisposed
+
+return exports

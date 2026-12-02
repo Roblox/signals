@@ -10,6 +10,27 @@ local createSignal = SignalsImplicitScope.createSignal
 local createComputed = SignalsImplicitScope.createComputed
 local createEffect = SignalsImplicitScope.createEffect
 
+it("uses setup selected after the implicit-scope module was loaded", function()
+	local Signals = require(Packages.Signals)
+	Signals.disableDebug()
+	local calls = 0
+	Signals.setHooks({
+		onSignalSet = function()
+			calls += 1
+		end,
+	})
+	local get, set = createSignal(0)
+	local values = {}
+	local stop = createEffect(function()
+		table.insert(values, get())
+	end)
+	set(1)
+	expect(calls).toEqual(1)
+	expect(values).toEqual({ 0, 1 })
+	stop()
+	Signals.disableDebug()
+end)
+
 it("should track signals without explicit scope passing", function()
 	local count = 0
 

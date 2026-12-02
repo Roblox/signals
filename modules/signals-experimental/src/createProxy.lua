@@ -1,11 +1,6 @@
 local Packages = script.Parent.Parent
 
 local Signals = require(Packages.Signals)
-local createSignal = Signals.createSignal
-local createComputed = Signals.createComputed
-
-local SignalsScheduler = require(Packages.SignalsScheduler)
-local batch = SignalsScheduler.batch
 
 type scope = Signals.scope
 type getter<T> = Signals.getter<T>
@@ -18,14 +13,16 @@ export type proxy<T> = typeof(setmetatable({}, {} :: { __call: (unknown, scope?)
 -- TODO: new solver
 -- export type proxy<T> = setmetatable<T, { __call: (unknown, scope?) -> readonly<T> }>
 
-local function createWrappedSignal<T>(initial: T): { getter: getter<T>, setter: setter<T> }
-	local getter, setter = createSignal(function()
-		return initial
-	end)
-	return { getter = getter, setter = setter }
-end
-
 local function createProxy<T>(initial: T & {}): proxy<T>
+	local createSignal = Signals.createSignal
+	local createComputed = Signals.createComputed
+	local batch = Signals.batch
+	local function createWrappedSignal<V>(value: V): { getter: getter<V>, setter: setter<V> }
+		local getter, setter = createSignal(function()
+			return value
+		end)
+		return { getter = getter, setter = setter }
+	end
 	local signals = {}
 
 	for k, v in initial :: {} do

@@ -1,4 +1,5 @@
 export type work = () -> ()
+export type Scheduler = { batch: (work) -> (), flush: () -> (), schedule: (work) -> () }
 
 local Packages = script.Parent.Parent
 local SignalsFlags = require(Packages.SignalsFlags)
@@ -127,9 +128,54 @@ local function schedule(work: work)
 	table.insert(continuations, work)
 end
 
+local function batchPlain(fn: work)
+	if isContinuing then
+		fn()
+		return
+	end
+	isContinuing = true
+	fn()
+	runWork()
+	table.clear(continuations)
+	isContinuing = false
+end
+
+local function batchRecovering(fn: work)
+	if isContinuing then
+		fn()
+		return
+	end
+	isContinuing = true
+	local ok, err = xpcall(fn :: () -> unknown, debug.traceback)
+	local continuationsOk, continuationsErr = runContinuations()
+	table.clear(continuations)
+	isContinuing = false
+	if not ok then
+		error(err, 0)
+	end
+	if not continuationsOk then
+		error(continuationsErr, 0)
+	end
+end
+
+local unprofiledBatch: (work) -> () = if SignalsSchedulerResetStateAfterErrors then batchRecovering else batchPlain
+local function noopWork() end
+local function flushUnprofiled()
+	unprofiledBatch(noopWork)
+end
+
+local function capture(): Scheduler
+	return {
+		schedule = schedule,
+		batch = if hooksInstalled then batch else unprofiledBatch,
+		flush = if hooksInstalled then flush else flushUnprofiled,
+	}
+end
+
 return {
 	batch = batch,
 	flush = flush,
 	schedule = schedule,
 	setHooks = setHooks,
+	capture = capture,
 }

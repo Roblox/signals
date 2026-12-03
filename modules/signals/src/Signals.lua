@@ -1,7 +1,6 @@
 local Packages = script.Parent.Parent
 local Flags = require(Packages.SignalsFlags)
 local SignalsEffectCleanup = Flags.SignalsEffectCleanup
-local SetupTimeConfiguration = Flags.SignalsSetupTimeConfiguration
 local DefaultScheduler = require(Packages.SignalsScheduler)
 
 local callUserSpace = require(script.Parent.callUserSpace)
@@ -499,19 +498,11 @@ local function createConstructors(scheduler: Scheduler): Constructors
 	}
 end
 
-local scheduler: Scheduler = if SetupTimeConfiguration
-	then DefaultScheduler.capture()
-	else {
-		schedule = DefaultScheduler.schedule,
-		flush = DefaultScheduler.flush,
-		batch = DefaultScheduler.batch,
-	}
+local scheduler: Scheduler = DefaultScheduler.capture()
 local config: Config = {}
 local hooks: Hooks? = nil
 local explicitDebug = false
-local setupTime = SetupTimeConfiguration
 local debugStates: { [any]: any }? = nil
-local legacy: typeof(require(script.Parent.Instrumented).new(scheduler, {}))? = nil
 
 local initial = createConstructors(scheduler)
 local Signals = {
@@ -546,12 +537,6 @@ local function selectImplementation()
 	end
 end
 
-if not setupTime then
-	local implementation = instrumented()
-	legacy = implementation
-	install(implementation)
-end
-
 local function configure(options: Config)
 	if options.showInternals ~= nil then
 		config.showInternals = options.showInternals
@@ -562,40 +547,20 @@ local function configure(options: Config)
 	if options.report ~= nil then
 		config.report = options.report
 	end
-	if not setupTime then
-		(legacy :: typeof(instrumented())).configure(options)
-	else
-		selectImplementation()
-	end
+	selectImplementation()
 end
 
 local function setHooks(value: Hooks?)
 	hooks = if value then table.clone(value) else nil
-	if not setupTime then
-		(legacy :: typeof(instrumented())).setHooks(hooks)
-	else
-		selectImplementation()
-	end
-end
-
-local function beginSetup()
-	if not setupTime then
-		setupTime = true
-		scheduler = DefaultScheduler.capture()
-		Signals.batch = scheduler.batch
-		Signals.flush = scheduler.flush
-		Signals.schedule = scheduler.schedule
-	end
+	selectImplementation()
 end
 
 local function enableDebug(options: Config?)
-	beginSetup()
 	explicitDebug = true
 	configure(options or { showInternals = true, warnScopelessReads = true })
 end
 
 local function disableDebug()
-	beginSetup()
 	explicitDebug = false
 	hooks = nil
 	configure({ showInternals = false, warnScopelessReads = false })
@@ -607,7 +572,6 @@ local function loadScheduler(value: Scheduler?)
 		assert(type(value.flush) == "function", "Signals: scheduler.flush must be a function")
 		assert(type(value.batch) == "function", "Signals: scheduler.batch must be a function")
 	end
-	setupTime = true
 	scheduler = if value then table.clone(value) else DefaultScheduler.capture()
 	selectImplementation()
 	Signals.batch = scheduler.batch

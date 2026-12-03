@@ -109,13 +109,8 @@ it("reports signal sets and the number of notified observers", function()
 	expect(notified).toEqual({ 2, 0 })
 	Signals.setHooks(nil)
 	set(3)
-	if require(Packages.SignalsFlags).SignalsSetupTimeConfiguration then
-		expect(setCount).toEqual(3)
-		expect(notified).toEqual({ 2, 0, 0 })
-	else
-		expect(setCount).toEqual(2)
-		expect(notified).toEqual({ 2, 0 })
-	end
+	expect(setCount).toEqual(3)
+	expect(notified).toEqual({ 2, 0, 0 })
 end)
 local SignalsEffectCleanup = require(Packages.SignalsFlags).SignalsEffectCleanup
 

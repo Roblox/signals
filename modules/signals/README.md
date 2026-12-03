@@ -18,7 +18,7 @@ local createSignal = Signals.createSignal
 local createEffect = Signals.createEffect
 ```
 
-The `SignalsSetupTimeConfiguration` rollout flag selects this behavior for `configure` and `setHooks` as well. When the flag is off, those existing methods retain live configuration behavior until an explicit setup method is called. `enableDebug`, `disableDebug` and `loadScheduler` always opt into setup-time selection. With setup-time selection, options and hooks are copied; changing their input tables does not affect existing graphs.
+Setup-time selection also applies to `configure` and `setHooks`. Options and hooks are copied; changing their input tables does not affect existing graphs. Consumers control rollout by gating their upgrade to this library version. Configure Signals before mount and obtain constructor references afterward; dispose and remount existing graphs to change their instrumentation.
 
 Plain constructors contain no profiling or diagnostic evaluation wrappers. The instrumented implementation and its debug registry are loaded only when needed. Returned cleanup retains its existing flag default and `options.cleanup` override. External scheduling remains an explicit per-effect option and defers the first run. These functional features are available with diagnostics disabled.
 

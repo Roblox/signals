@@ -13,6 +13,44 @@ local batch = SignalsScheduler.batch
 
 local createProxy = require(script.Parent.Parent.createProxy)
 
+it("retains its scheduler for fields added after setup changes", function()
+	local queue = {}
+	local batching = false
+	local function flush()
+		if not batching then
+			while #queue > 0 do
+				assert(table.remove(queue, 1), "expected queued work")()
+			end
+		end
+	end
+	Signals.loadScheduler({
+		schedule = function(work)
+			table.insert(queue, work)
+		end,
+		flush = flush,
+		batch = function(work)
+			batching = true
+			work()
+			batching = false
+			flush()
+		end,
+	})
+	local proxy = createProxy({ first = 1 } :: { [string]: number })
+	local values = {}
+	local stop = Signals.createEffect(function(scope)
+		local sum = 0
+		for _, value in proxy(scope) do
+			sum += value
+		end
+		table.insert(values, sum)
+	end)
+	Signals.loadScheduler()
+	proxy.second = 2
+	proxy.second = 3
+	expect(values).toEqual({ 1, 3, 4 })
+	stop()
+end)
+
 it("should crash when attempting to write to a read-only instance", function()
 	local proxy = createProxy({
 		foo = 123,

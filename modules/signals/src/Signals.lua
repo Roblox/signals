@@ -1,8 +1,7 @@
 local Packages = script.Parent.Parent
-local SignalsScheduler = require(Packages.SignalsScheduler)
-local SignalsEffectCleanup = require(Packages.SignalsFlags).SignalsEffectCleanup
-local flush = SignalsScheduler.flush
-local schedule = SignalsScheduler.schedule
+local Flags = require(Packages.SignalsFlags)
+local SignalsEffectCleanup = Flags.SignalsEffectCleanup
+local DefaultScheduler = require(Packages.SignalsScheduler)
 
 local callUserSpace = require(script.Parent.callUserSpace)
 
@@ -11,8 +10,30 @@ export type setter<T> = (update<T>) -> ()
 export type update<T> = ((previous: T) -> T) | T
 export type equals<T> = (current: T, incoming: T) -> boolean
 export type dispose = () -> ()
-export type work = () -> ()
 export type SignalOptions = { flushOnSet: boolean? }
+export type EffectOptions = { cleanup: boolean? }
+export type work = () -> ()
+export type Scheduler = { schedule: (work) -> (), flush: () -> (), batch: (work) -> () }
+export type Config = {
+	showInternals: boolean?,
+	warnScopelessReads: boolean?,
+	report: ((string) -> ())?,
+}
+export type Hooks = {
+	onSignalSet: (() -> ())?,
+	onSignalNotify: ((number) -> ())?,
+	beginComputedEval: (() -> number)?,
+	endComputedEval: ((number) -> ())?,
+	beginEffectRun: (() -> number)?,
+	endEffectRun: ((number, string?) -> ())?,
+}
+
+type Constructors = {
+	createSignal: <T>((() -> T) | T, equals<T>?, string?, SignalOptions?) -> (getter<T>, setter<T>),
+	createComputed: <T>((scope) -> T, (equals<T> | string)?, string?) -> getter<T>,
+	createEffect: ((scope) -> ...(() -> ()), ((work) -> ())?, string?, EffectOptions?) -> dispose,
+	isCallable: (any) -> boolean,
+}
 
 -- The "scope" function is used by a source (signals and computeds) to register itself with
 -- an observer (computeds and effects) when the source is read
@@ -30,86 +51,6 @@ type source = (observer?, true?) -> number
 -- The "observer" function is used by a source to notify the observer that one of its sources may be stale
 type observer = () -> ()
 
---[[
-	Diagnostics are configured by the host rather than compiled in, because what
-	counts as a problem depends on the runtime driving these signals, and none of
-	it should cost anything when it has not been asked for.
-]]
-export type Config = {
-	-- Records state for signals and computeds created while enabled. Inspect it
-	-- with `getDebugState`. Off by default: it is an allocation per source.
-	showInternals: boolean?,
-	-- Reports a read that named no scope.
-	warnScopelessReads: boolean?,
-	-- Where a report goes. Defaults to `warn`.
-	report: ((message: string) -> ())?,
-}
-
-local showInternals = false
-local warnScopelessReads = false
-local activeEvaluationDepth = 0
-local debugStates: { [any]: any } = setmetatable({}, { __mode = "k" }) :: any
-
-local function getDebugState(getter: any): any
-	return debugStates[getter]
-end
-local report: (message: string) -> () = function(message: string)
-	warn(message)
-end
-
-local function configure(options: Config)
-	if options.showInternals ~= nil then
-		showInternals = options.showInternals
-	end
-	if options.warnScopelessReads ~= nil then
-		warnScopelessReads = options.warnScopelessReads
-	end
-	if options.report ~= nil then
-		report = options.report
-	end
-end
-
---[[
-	Timings for a profiler, supplied by the host rather than required, so nothing
-	here knows about the runtime using it. Bound as upvalues rather than read out of
-	a table per call; unhooked paths branch before doing instrumentation work.
-
-	The `begin` hooks return whatever the host measures in, and it comes back to the
-	matching `end`, so this file never decides what a timestamp is.
-]]
-export type Hooks = {
-	onSignalSet: (() -> ())?,
-	onSignalNotify: ((count: number) -> ())?,
-	beginComputedEval: (() -> number)?,
-	endComputedEval: ((startedAt: number) -> ())?,
-	beginEffectRun: (() -> number)?,
-	endEffectRun: ((startedAt: number, debugName: string?) -> ())?,
-}
-
-local function noop() end
-local function noopReturningZero()
-	return 0
-end
-
-local onSignalSet: () -> () = noop
-local onSignalNotify: (count: number) -> () = noop
-local beginComputedEval: () -> number = noopReturningZero
-local endComputedEval: (startedAt: number) -> () = noop
-local beginEffectRun: () -> number = noopReturningZero
-local endEffectRun: (startedAt: number, debugName: string?) -> () = noop
-local hooksInstalled = false
-
-local function setHooks(hooks: Hooks?)
-	local given: any = if hooks ~= nil then hooks else {}
-	hooksInstalled = next(given) ~= nil
-	onSignalSet = given.onSignalSet or noop
-	onSignalNotify = given.onSignalNotify or noop
-	beginComputedEval = given.beginComputedEval or noopReturningZero
-	endComputedEval = given.endComputedEval or noop
-	beginEffectRun = given.beginEffectRun or noopReturningZero
-	endEffectRun = given.endEffectRun or noop
-end
-
 type set<T> = { [T]: true? }
 local WeakSetMetatable = table.freeze({ __mode = "k" })
 local function createWeakSet<T>(set: set<T>)
@@ -118,23 +59,6 @@ end
 
 local function defaultEquals<T>(current: T, incoming: T)
 	return current == incoming
-end
-
---[[
-	Reports a read that named no scope, so nothing re-runs when the value changes.
-
-	Deduplicated by source line, because the reads worth finding are the ones
-	inside an evaluation that runs repeatedly.
-]]
-local reportedScopelessReads: { [string]: true } = {}
-
-local function reportScopelessRead()
-	local source, line = debug.info(4, "sl")
-	local where = `{tostring(source)}:{tostring(line)}`
-	if reportedScopelessReads[where] == nil then
-		reportedScopelessReads[where] = true
-		report(`Signals: a source was read without naming a scope at {where}, so nothing re-runs when it changes`)
-	end
 end
 
 -- A table carrying `__call` is callable when its metatable is visible.
@@ -183,134 +107,10 @@ end
 local validationEnabled = _G.__SIGNALS_VALIDATION_ENABLED__ or _G.__DEV__
 local callUserSpaceWithScope = if validationEnabled then callUserSpaceWithScopeValidation else callUserSpace :: never
 
-local function evaluateWithScope(fn: (scope) -> any, scopeValue: scope): any
-	if not warnScopelessReads then
-		return callUserSpaceWithScope(fn, scopeValue)
+local function createComputed<T>(computed: (scope) -> T, equals: equals<T>? | string, _debugName: string?): getter<T>
+	if type(equals) == "string" then
+		equals = nil
 	end
-	activeEvaluationDepth += 1
-	local ok, result = xpcall(function()
-		return callUserSpaceWithScope(fn, scopeValue)
-	end, debug.traceback)
-	activeEvaluationDepth -= 1
-	if not ok then
-		error(result, 0)
-	end
-	return result
-end
-
--- Keep the third position for the optional debug name added by the diagnostics
--- branch, so the no-flush option has the same position when both land.
-local function createSignal<T>(
-	initial: (() -> T) | T,
-	equals: equals<T>?,
-	debugName: string?,
-	options: SignalOptions?
-): (getter<T>, setter<T>)
-	local isInitialized = false
-	local version = 0
-
-	local value: T
-	local observers: set<observer>
-
-	local isEqual: equals<T> = if equals ~= nil then equals else defaultEquals
-	local debugState: any = if showInternals then { name = debugName, version = 0, value = initial } else nil
-
-	local function ensureInitialized()
-		if not isInitialized then
-			isInitialized = true
-			value = if typeof(initial) == "function" then callUserSpace(initial) else initial
-			version = os.clock()
-			observers = createWeakSet({})
-			if debugState then
-				debugState.version = version
-				debugState.value = value
-				debugState.observers = observers
-			end
-		end
-	end
-
-	local function source(childObserver: observer?, delete: true?)
-		if childObserver ~= nil then
-			if delete then
-				observers[childObserver] = nil
-			else
-				observers[childObserver] = true
-			end
-			return 0
-		else
-			return version
-		end
-	end
-
-	local function connectToScope(requestor: scope | false | nil)
-		if requestor then
-			local childObserver = requestor(source)
-			-- A scope may decline to observe, and a nil key would raise here instead
-			-- of at the scope that returned it.
-			if childObserver ~= nil then
-				observers[childObserver] = true
-			end
-		elseif requestor == nil and warnScopelessReads and activeEvaluationDepth > 0 then
-			-- `false` is a deliberate untracked read. Omitting the argument entirely
-			-- is the mistake worth reporting.
-			reportScopelessRead()
-		end
-	end
-
-	local function notifyObservers()
-		if hooksInstalled then
-			local count = 0
-			for childObserver in observers do
-				childObserver()
-				count += 1
-			end
-			onSignalNotify(count)
-		else
-			for childObserver in observers do
-				childObserver()
-			end
-		end
-		table.clear(observers)
-	end
-
-	local function getter(requestor: scope | false | nil): T
-		ensureInitialized()
-		connectToScope(requestor)
-		return value
-	end
-
-	--[[
-		Every function reaching a setter is a functional update, called with the
-		stored value. To store a function as the value, return it from an updater:
-		`set(function() return callback end)`.
-	]]
-	local function setter(update: update<T>)
-		ensureInitialized()
-		local newValue = if typeof(update) == "function" then callUserSpace(update, value) else update
-		if not callUserSpace(isEqual, value, newValue) then
-			if hooksInstalled then
-				onSignalSet()
-			end
-			value = newValue
-			version = os.clock()
-			if debugState then
-				debugState.version = version
-				debugState.value = value
-			end
-			notifyObservers()
-			if options == nil or options.flushOnSet ~= false then
-				flush()
-			end
-		end
-	end
-
-	if debugState then
-		debugStates[getter] = debugState
-	end
-	return getter, setter
-end
-
-local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, debugName: string?): getter<T>
 	local isInitialized = false
 	local isStale = false
 	local cachedVersion = 0
@@ -320,20 +120,20 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 	local sources: set<source>
 	local observers: set<observer>
 
-	local isEqual: equals<T> = if equals ~= nil then equals else defaultEquals
-	local debugState: any = if showInternals then { name = debugName, version = 0 } else nil
-
-	local function notifyObservers()
-		for childObserver in observers do
-			childObserver()
+	local isEqual: equals<T> = if type(equals) == "function" then equals else defaultEquals
+	local compare: equals<T> = if validationEnabled
+		then function(current: T, incoming: T): boolean
+			return callUserSpace(isEqual, current, incoming)
 		end
-		table.clear(observers)
-	end
+		else isEqual
 
 	local function observer()
 		if not isStale then
 			isStale = true
-			notifyObservers()
+			for childObserver in observers do
+				childObserver()
+			end
+			table.clear(observers)
 		end
 	end
 
@@ -342,68 +142,13 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 		return observer
 	end
 
-	local function evaluate(): T
-		if not hooksInstalled then
-			return evaluateWithScope(computed, scope)
+	local evaluate: () -> T = if validationEnabled
+		then function(): T
+			return callUserSpaceWithScope(computed, scope)
 		end
-		local startedAt = beginComputedEval()
-		local ok, result = xpcall(function()
-			return evaluateWithScope(computed, scope)
-		end, debug.traceback)
-		endComputedEval(startedAt)
-		if not ok then
-			error(result, 0)
+		else function(): T
+			return computed(scope)
 		end
-		return result
-	end
-
-	local function ensureInitialized()
-		if not isInitialized then
-			isInitialized = true
-			observers = createWeakSet({})
-			sources = {}
-			value = evaluate()
-			absoluteVersion = os.clock()
-			cachedVersion = absoluteVersion
-			if debugState then
-				debugState.version = absoluteVersion
-				debugState.value = value
-			end
-		end
-	end
-
-	local function disconnectSources()
-		for parentSource in sources do
-			parentSource(observer, true)
-		end
-		table.clear(sources)
-	end
-
-	local function flushNotifications()
-		if isStale then
-			isStale = false
-			for parentSource in sources do
-				local newVersion = parentSource()
-				if newVersion > absoluteVersion then
-					disconnectSources()
-					local newValue = evaluate()
-					absoluteVersion = os.clock()
-					if not callUserSpace(isEqual, value, newValue) then
-						value = newValue
-						cachedVersion = absoluteVersion
-						if debugState then
-							debugState.version = absoluteVersion
-							debugState.value = value
-						end
-					end
-					return
-				end
-			end
-			for parentSource in sources do
-				parentSource(observer)
-			end
-		end
-	end
 
 	local function source(childObserver: observer?, delete: true?)
 		if childObserver ~= nil then
@@ -413,13 +158,47 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 				observers[childObserver] = true
 			end
 			return 0
-		else
-			flushNotifications()
-			return cachedVersion
 		end
+		if isStale then
+			isStale = false
+			local changed = false
+			for parentSource in sources do
+				local newVersion = parentSource()
+				if newVersion > absoluteVersion then
+					changed = true
+					break
+				end
+			end
+			if changed then
+				for parentSource in sources do
+					parentSource(observer, true)
+				end
+				table.clear(sources)
+				local newValue = evaluate()
+				absoluteVersion = os.clock()
+				if not compare(value, newValue) then
+					value = newValue
+					cachedVersion = absoluteVersion
+				end
+			else
+				for parentSource in sources do
+					parentSource(observer)
+				end
+			end
+		end
+		return cachedVersion
 	end
 
-	local function connectToScope(requestor: scope | false | nil)
+	local function getter(requestor: scope | false | nil): T
+		if not isInitialized then
+			isInitialized = true
+			observers = createWeakSet({})
+			sources = {}
+			value = evaluate()
+			absoluteVersion = os.clock()
+			cachedVersion = absoluteVersion
+		end
+		source()
 		if requestor then
 			local childObserver = requestor(source)
 			-- A scope may decline to observe, and a nil key would raise here instead
@@ -427,181 +206,391 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 			if childObserver ~= nil then
 				observers[childObserver] = true
 			end
-		elseif requestor == nil and warnScopelessReads and activeEvaluationDepth > 0 then
-			-- `false` is a deliberate untracked read. Omitting the argument entirely
-			-- is the mistake worth reporting.
-			reportScopelessRead()
 		end
-	end
-
-	local function getter(requestor: scope | false | nil): T
-		ensureInitialized()
-		flushNotifications()
-		connectToScope(requestor)
 		return value
 	end
 
-	if debugState then
-		debugStates[getter] = debugState
-	end
 	return getter
 end
 
---[[
-	An effect may return a cleanup function, which runs before the next run of the
-	body and once more on dispose.
+local function createConstructors(scheduler: Scheduler): Constructors
+	local flush = scheduler.flush
+	local schedule = scheduler.schedule
 
-	`scheduleWork` hands the timing of every run, including the first, to a host
-	that has its own queue to order this against. Without it the scheduler above
-	is used and the first run is immediate, as before.
-]]
-local function createEffect(
-	effect: (scope) -> ...(() -> ()),
-	scheduleWork: ((work) -> ())?,
-	debugName: string?
-): dispose
-	local isInitialized = false
-	local isScheduled = false
-	local isDisposed = false
-	local version = 0
-	local cleanup: (() -> ())? = nil
+	-- Keep the third position for the optional debug name added by the diagnostics
+	-- branch, so the no-flush option has the same position when both land.
+	local function createSignal<T>(
+		initial: (() -> T) | T,
+		equals: equals<T>?,
+		_debugName: string?,
+		options: SignalOptions?
+	): (getter<T>, setter<T>)
+		local isInitialized = false
+		local version = 0
 
-	local sources: set<source> = {}
+		local value: T
+		local observers: set<observer>
 
-	local observer: observer
+		local isEqual: equals<T> = if type(equals) == "function" then equals else defaultEquals
 
-	local function runCleanup()
-		if cleanup then
-			local fn = cleanup
-			cleanup = nil
-			-- Swallowed so a failing cleanup cannot stop the effect re-running, but
-			-- reported, because it is otherwise a completely silent failure.
-			local ok, err: any = xpcall(fn, debug.traceback)
-			if not ok then
-				warn(`Signals: effect cleanup errored{if debugName then ` in '{debugName}'` else ""}: {err}`)
-			end
-		end
-	end
-
-	local function disconnectSources()
-		for source in sources do
-			source(observer, true)
-		end
-		table.clear(sources)
-	end
-
-	local function dispose()
-		isDisposed = true
-		runCleanup()
-		disconnectSources()
-	end
-
-	local function scope(parentSource: source)
-		sources[parentSource] = true
-		return observer
-	end
-
-	local function runEffect()
-		runCleanup()
-		local result
-		if hooksInstalled then
-			local startedAt = beginEffectRun()
-			local ok, value = xpcall(function()
-				return evaluateWithScope(effect, scope)
-			end, debug.traceback)
-			endEffectRun(startedAt, debugName)
-			if not ok then
-				error(value, 0)
-			end
-			result = value
-		else
-			result = evaluateWithScope(effect, scope)
-		end
-		if SignalsEffectCleanup and typeof(result) == "function" then
-			cleanup = result
-			if isDisposed then
-				runCleanup()
-			end
-		end
-	end
-
-	local processNotification: () -> ()
-
-	-- A host scheduler must defer work until after the current notification pass.
-	-- Running it inline can drop the effect's new subscription when the source
-	-- clears its observer set at the end of that pass.
-	local function enqueueExternal()
-		local returned = false
-		local ok, err: any = xpcall(function()
-			(scheduleWork :: (work) -> ())(function()
-				assert(returned, "Signals: scheduleWork must defer effect work")
-				processNotification()
-			end)
-		end, debug.traceback)
-		returned = true
-		if not ok then
-			isScheduled = false
-			error(err, 0)
-		end
-	end
-
-	function processNotification()
-		if isDisposed then
-			return
-		end
-		isScheduled = false
-		-- A deferred first run has no sources to compare versions against yet.
-		if not isInitialized then
-			runEffect()
-			version = os.clock()
-			isInitialized = true
-			return
-		end
-		for parentSource in sources do
-			local newVersion = parentSource()
-			if newVersion > version then
-				disconnectSources()
-				runEffect()
+		local function ensureInitialized()
+			if not isInitialized then
+				isInitialized = true
+				value = if typeof(initial) == "function" then callUserSpace(initial) else initial
 				version = os.clock()
+				observers = createWeakSet({})
+			end
+		end
+
+		local function source(childObserver: observer?, delete: true?)
+			if childObserver ~= nil then
+				if delete then
+					observers[childObserver] = nil
+				else
+					observers[childObserver] = true
+				end
+				return 0
+			else
+				return version
+			end
+		end
+
+		local function connectToScope(requestor: scope | false | nil)
+			if requestor then
+				local childObserver = requestor(source)
+				-- A scope may decline to observe, and a nil key would raise here instead
+				-- of at the scope that returned it.
+				if childObserver ~= nil then
+					observers[childObserver] = true
+				end
+			end
+		end
+
+		local function notifyObservers()
+			for childObserver in observers do
+				childObserver()
+			end
+			table.clear(observers)
+		end
+
+		local function getter(requestor: scope | false | nil): T
+			ensureInitialized()
+			connectToScope(requestor)
+			return value
+		end
+
+		--[[
+		Every function reaching a setter is a functional update, called with the
+		stored value. To store a function as the value, return it from an updater:
+		`set(function() return callback end)`.
+	]]
+		local function setter(update: update<T>)
+			ensureInitialized()
+			local newValue = if typeof(update) == "function" then callUserSpace(update, value) else update
+			if not callUserSpace(isEqual, value, newValue) then
+				value = newValue
+				version = os.clock()
+				notifyObservers()
+				if options == nil or options.flushOnSet ~= false then
+					flush()
+				end
+			end
+		end
+
+		return getter, setter
+	end
+
+	local function createImmediateEffect(
+		effect: (scope) -> (),
+		_scheduleWork: ((work) -> ())?,
+		onDispose: (() -> ())?
+	): dispose
+		local isScheduled = false
+		local isDisposed = false
+		local version = 0
+
+		local sources: set<source> = {}
+
+		local observer: observer
+
+		local function disconnectSources()
+			for source in sources do
+				source(observer, true)
+			end
+			table.clear(sources)
+		end
+
+		local function dispose()
+			isDisposed = true
+			if onDispose then
+				onDispose()
+			end
+			disconnectSources()
+		end
+
+		local function scope(parentSource: source)
+			sources[parentSource] = true
+			return observer
+		end
+
+		local function processNotification()
+			if not isDisposed then
+				isScheduled = false
+				for parentSource in sources do
+					local newVersion = parentSource()
+					if newVersion > version then
+						disconnectSources()
+						callUserSpaceWithScope(effect, scope)
+						version = os.clock()
+						return
+					end
+				end
+				for parentSource in sources do
+					parentSource(observer)
+				end
+			end
+		end
+
+		function observer()
+			if not isDisposed then
+				if not isScheduled then
+					isScheduled = true
+					schedule(processNotification)
+				end
+			end
+		end
+
+		callUserSpaceWithScope(effect, scope)
+		version = os.clock()
+
+		return dispose
+	end
+	local function createScheduledEffect(
+		effect: (scope) -> (),
+		externalScheduler: ((work) -> ())?,
+		onDispose: (() -> ())?
+	): dispose
+		local scheduleWork = assert(externalScheduler, "Signals: external scheduler is required")
+		local isScheduled = false
+		local isDisposed = false
+		local isInitialized = false
+		local version = 0
+		local sources: set<source> = {}
+		local observer: observer
+		local function disconnectSources()
+			for source in sources do
+				source(observer, true)
+			end
+			table.clear(sources)
+		end
+		local function scope(parentSource: source)
+			sources[parentSource] = true
+			return observer
+		end
+		local function processNotification()
+			if isDisposed then
 				return
 			end
-		end
-		-- Nothing moved, so re-attach and skip the body.
-		for parentSource in sources do
-			parentSource(observer)
-		end
-	end
-
-	function observer()
-		if not isDisposed and not isScheduled then
-			isScheduled = true
-			if scheduleWork then
-				enqueueExternal()
-			else
-				schedule(processNotification)
+			isScheduled = false
+			if not isInitialized then
+				callUserSpaceWithScope(effect, scope)
+				version = os.clock()
+				isInitialized = true
+				return
+			end
+			for parentSource in sources do
+				if parentSource() > version then
+					disconnectSources()
+					callUserSpaceWithScope(effect, scope)
+					version = os.clock()
+					return
+				end
+			end
+			for parentSource in sources do
+				parentSource(observer)
 			end
 		end
-	end
-
-	if scheduleWork then
+		local function enqueue()
+			local returned = false
+			local ok, err = xpcall(function()
+				scheduleWork(function()
+					assert(returned, "Signals: scheduleWork must defer effect work")
+					processNotification()
+				end)
+			end, debug.traceback)
+			returned = true
+			if not ok then
+				isScheduled = false
+				error(err, 0)
+			end
+		end
+		observer = function()
+			if not isDisposed and not isScheduled then
+				isScheduled = true
+				enqueue()
+			end
+		end
 		isScheduled = true
-		enqueueExternal()
-	else
-		runEffect()
-		version = os.clock()
-		isInitialized = true
+		enqueue()
+		return function()
+			isDisposed = true
+			if onDispose then
+				onDispose()
+			end
+			disconnectSources()
+		end
 	end
 
-	return dispose
+	local function createEffect(
+		effect: (scope) -> ...(() -> ()),
+		scheduleWork: ((work) -> ())?,
+		debugName: string?,
+		options: EffectOptions?
+	): dispose
+		local enableCleanup = if options and options.cleanup ~= nil then options.cleanup else SignalsEffectCleanup
+		local create: ((scope) -> (), ((work) -> ())?, (() -> ())?) -> dispose = if scheduleWork
+			then createScheduledEffect
+			else createImmediateEffect
+		if not enableCleanup then
+			return create(effect, scheduleWork :: (work) -> ())
+		end
+		local cleanup: (() -> ())? = nil
+		local disposed = false
+		local function runCleanup()
+			local fn = cleanup
+			cleanup = nil
+			if fn then
+				local ok, err = xpcall(fn :: () -> unknown, debug.traceback)
+				if not ok then
+					warn(`Signals: effect cleanup errored{if debugName then ` in '{debugName}'` else ""}: {err}`)
+				end
+			end
+		end
+		return create(
+			function(scope)
+				if cleanup then
+					runCleanup()
+				end
+				local result = effect(scope)
+				if typeof(result) == "function" then
+					cleanup = result
+					if disposed then
+						runCleanup()
+					end
+				end
+			end,
+			scheduleWork :: (work) -> (),
+			function()
+				disposed = true
+				if cleanup then
+					runCleanup()
+				end
+			end
+		)
+	end
+
+	return {
+		createSignal = createSignal,
+		createComputed = createComputed,
+		createEffect = createEffect,
+
+		isCallable = isCallable,
+	}
 end
 
-return {
-	createSignal = createSignal,
-	createComputed = createComputed,
-	createEffect = createEffect,
+local scheduler: Scheduler = DefaultScheduler.capture()
+local config: Config = {}
+local hooks: Hooks? = nil
+local explicitDebug = false
+local debugStates: { [any]: any }? = nil
 
-	configure = configure,
-	getDebugState = getDebugState,
-	setHooks = setHooks,
-	isCallable = isCallable,
+local initial = createConstructors(scheduler)
+local Signals = {
+	createSignal = initial.createSignal,
+	createComputed = initial.createComputed,
+	createEffect = initial.createEffect,
+	isCallable = initial.isCallable,
 }
+
+local function instrumented()
+	if debugStates == nil then
+		debugStates = setmetatable({}, { __mode = "k" }) :: any
+	end
+	return require(script.Parent.Instrumented).new(scheduler, debugStates :: { [any]: any })
+end
+
+local function install(implementation: Constructors)
+	Signals.createSignal = implementation.createSignal
+	Signals.createComputed = implementation.createComputed
+	Signals.createEffect = implementation.createEffect
+	Signals.isCallable = implementation.isCallable
+end
+
+local function selectImplementation()
+	if explicitDebug or config.showInternals or config.warnScopelessReads or (hooks and next(hooks) ~= nil) then
+		local implementation = instrumented()
+		implementation.configure(config)
+		implementation.setHooks(hooks)
+		install(implementation)
+	else
+		install(createConstructors(scheduler))
+	end
+end
+
+local function configure(options: Config)
+	if options.showInternals ~= nil then
+		config.showInternals = options.showInternals
+	end
+	if options.warnScopelessReads ~= nil then
+		config.warnScopelessReads = options.warnScopelessReads
+	end
+	if options.report ~= nil then
+		config.report = options.report
+	end
+	selectImplementation()
+end
+
+local function setHooks(value: Hooks?)
+	hooks = if value then table.clone(value) else nil
+	selectImplementation()
+end
+
+local function enableDebug(options: Config?)
+	explicitDebug = true
+	configure(options or { showInternals = true, warnScopelessReads = true })
+end
+
+local function disableDebug()
+	explicitDebug = false
+	hooks = nil
+	configure({ showInternals = false, warnScopelessReads = false })
+end
+
+local function loadScheduler(value: Scheduler?)
+	if value then
+		assert(type(value.schedule) == "function", "Signals: scheduler.schedule must be a function")
+		assert(type(value.flush) == "function", "Signals: scheduler.flush must be a function")
+		assert(type(value.batch) == "function", "Signals: scheduler.batch must be a function")
+	end
+	scheduler = if value then table.clone(value) else DefaultScheduler.capture()
+	selectImplementation()
+	Signals.batch = scheduler.batch
+	Signals.flush = scheduler.flush
+	Signals.schedule = scheduler.schedule
+end
+
+local function getDebugState(getter: any): any
+	return if debugStates then debugStates[getter] else nil
+end
+
+Signals.configure = configure
+Signals.setHooks = setHooks
+Signals.enableDebug = enableDebug
+Signals.disableDebug = disableDebug
+Signals.loadScheduler = loadScheduler
+Signals.getDebugState = getDebugState
+Signals.batch = scheduler.batch
+Signals.flush = scheduler.flush
+Signals.schedule = scheduler.schedule
+
+return Signals

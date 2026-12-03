@@ -13,6 +13,60 @@ local batch = SignalsScheduler.batch
 local flush = SignalsScheduler.flush
 local schedule = SignalsScheduler.schedule
 
+it("captures an unprofiled drain without changing the shared queue", function()
+	SignalsScheduler.setHooks(nil)
+	local captured = SignalsScheduler.capture()
+	local calls = 0
+	SignalsScheduler.setHooks({
+		onBatch = function()
+			calls += 1
+		end,
+	})
+	local values = {}
+	captured.batch(function()
+		batch(function()
+			schedule(function()
+				table.insert(values, 1)
+				captured.schedule(function()
+					table.insert(values, 2)
+				end)
+			end)
+		end)
+	end)
+	expect(values).toEqual({ 1, 2 })
+	expect(calls).toEqual(0)
+	local profiled = SignalsScheduler.capture()
+	profiled.schedule(function() end)
+	profiled.flush()
+	expect(calls).toEqual(1)
+	SignalsScheduler.setHooks(nil)
+end)
+
+it("preserves error recovery in an unprofiled capture", function()
+	if not SignalsSchedulerResetStateAfterErrors then
+		return
+	end
+	SignalsScheduler.setHooks(nil)
+	local captured = SignalsScheduler.capture()
+	local ran = false
+	expect(function()
+		captured.batch(function()
+			captured.schedule(function()
+				ran = true
+			end)
+			error("body failure")
+		end)
+	end).toThrow("body failure")
+	expect(ran).toEqual(true)
+	ran = false
+	captured.batch(function()
+		captured.schedule(function()
+			ran = true
+		end)
+	end)
+	expect(ran).toEqual(true)
+end)
+
 it("reports one outer batch and all continuations drained in that batch", function()
 	local batches = 0
 	local counts = {}

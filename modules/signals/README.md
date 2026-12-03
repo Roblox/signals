@@ -2,6 +2,28 @@
 
 A minimal and scalable reactive state management framework for Luau.
 
+## Setup before mount
+
+Signals keeps one public module table. `Signals.enableDebug(options)` selects instrumented constructors. With no options, it enables debug state and scopeless-read reports. `Signals.disableDebug()` selects plain constructors and clears profiling hooks for future graphs. `Signals.loadScheduler(scheduler)` selects a scheduler with `schedule(work)`, `flush()` and `batch(work)` functions. Call it without an argument to capture the default SignalsScheduler again.
+
+The supplied functions use dot calls, without a `self` argument. `schedule` must enqueue work without running it inline. `flush` drains the queue, including work appended during the drain. `batch` runs its callback and defers draining until the outer batch completes. A custom scheduler owns its queue and error-recovery policy. Per-effect `scheduleWork` remains separate: it controls the first run as well as later runs and retains its deferred-work check.
+
+Call setup functions before creating a graph, then obtain constructor references. Existing signals, computeds and effects keep their implementation and scheduler functions. Saved constructor references also keep their implementation. Setup does not migrate queued work or retrofit diagnostics onto existing objects. Dispose and remount a graph to change its instrumentation. Use one scheduler for connected sources and effects; changing a scheduler does not move subscriptions between queues.
+
+```luau
+Signals.enableDebug({ showInternals = true, warnScopelessReads = true })
+Signals.setHooks(profilerHooks)
+Signals.loadScheduler(hostScheduler)
+local createSignal = Signals.createSignal
+local createEffect = Signals.createEffect
+```
+
+Setup-time selection also applies to `configure` and `setHooks`. Options and hooks are copied; changing their input tables does not affect existing graphs. Consumers control rollout by gating their upgrade to this library version. Configure Signals before mount and obtain constructor references afterward; dispose and remount existing graphs to change their instrumentation.
+
+Plain constructors contain no profiling or diagnostic evaluation wrappers. The instrumented implementation and its debug registry are loaded only when needed. Returned cleanup retains its existing flag default and `options.cleanup` override. External scheduling remains an explicit per-effect option and defers the first run. These functional features are available with diagnostics disabled.
+
+To capture scheduler profiling, install SignalsScheduler hooks before calling `Signals.loadScheduler()`. SignalsScheduler's existing `batch`, `flush` and `setHooks` methods retain their live behavior. `SignalsScheduler.capture()` selects functions for graph setup; an unprofiled capture uses the same queue and error-recovery policy without hook checks.
+
 ## Overview
 
 Signals provides fine-grained reactive primitives for building reactive systems. The core library consists of three fundamental primitives that enable automatic dependency tracking and efficient updates.
@@ -203,7 +225,7 @@ print(getFullName(false)) -- "Matt Tennant"
 Creates a reactive side effect that automatically re-runs when dependencies change.
 
 ```luau
-function createEffect(effect: (scope) -> ...(() -> ()), scheduleWork: ((work) -> ())?, debugName: string?): dispose
+function createEffect(effect: (scope) -> ...(() -> ()), scheduleWork: ((work) -> ())?, debugName: string?, options: EffectOptions?): dispose
 ```
 
 #### Parameters
@@ -211,6 +233,7 @@ function createEffect(effect: (scope) -> ...(() -> ()), scheduleWork: ((work) ->
 - **effect**: A function containing the side effect. Receives a `scope` parameter for tracking dependencies
 - **scheduleWork** *(optional)*: A host scheduler that must defer the supplied work until after the current notification pass. It also controls the first run.
 - **debugName** *(optional)*: A name included in effect timing hooks and cleanup error warnings.
+- **options.cleanup** *(optional)*: Override the `SignalsEffectCleanup` rollout flag for this effect. `true` runs returned cleanup functions; `false` ignores them.
 
 #### Returns
 
@@ -219,7 +242,7 @@ function createEffect(effect: (scope) -> ...(() -> ()), scheduleWork: ((work) ->
 #### Behavior
 
 - **Eager evaluation**: Runs immediately on creation unless `scheduleWork` is supplied
-- **Returned cleanup**: Under `SignalsEffectCleanup`, a returned function runs before the next effect run and on disposal. With the flag off, returned values are ignored as before.
+- **Returned cleanup**: When enabled by `SignalsEffectCleanup` or `options.cleanup = true`, a returned function runs before the next effect run and on disposal. `options.cleanup = false` keeps the old behavior even if the flag is on.
 - **Automatic re-runs**: Re-executes whenever dependencies change
 - **Automatic cleanup**: Old subscriptions are cleaned up before re-running
 - **Batched updates**: Multiple changes within a batch only trigger one re-run

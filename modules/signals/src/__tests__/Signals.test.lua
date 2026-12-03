@@ -10,9 +10,6 @@ local SignalsScheduler = require(Packages.SignalsScheduler)
 local batch = SignalsScheduler.batch
 
 local Signals = require(script.Parent.Parent.Signals)
-local createSignal = Signals.createSignal
-local createComputed = Signals.createComputed
-local createEffect = Signals.createEffect
 
 afterEach(function()
 	Signals.setHooks(nil)
@@ -40,11 +37,11 @@ it("pairs profiling hooks on successful computed and effect runs", function()
 		end,
 	})
 
-	local computed = createComputed(function(_scope)
+	local computed = Signals.createComputed(function(_scope)
 		return "value"
 	end)
 	expect(computed(false)).toEqual("value")
-	local dispose = createEffect(function(_scope) end, nil, "named effect")
+	local dispose = Signals.createEffect(function(_scope) end, nil, "named effect")
 	dispose()
 
 	expect(events).toEqual({ "computed begin", "computed end", "effect begin", "effect end" })
@@ -71,14 +68,14 @@ it("pairs profiling hooks when a computed or effect errors", function()
 			table.insert(events, "effect end")
 		end,
 	})
-	local computed = createComputed(function(_scope)
+	local computed = Signals.createComputed(function(_scope)
 		error("computed failed")
 	end)
 	expect(function()
 		computed(false)
 	end).toThrow("computed failed")
 	expect(function()
-		createEffect(function(_scope)
+		Signals.createEffect(function(_scope)
 			error("effect failed")
 		end, nil, "failing effect")
 	end).toThrow("effect failed")
@@ -96,11 +93,11 @@ it("reports signal sets and the number of notified observers", function()
 			table.insert(notified, count)
 		end,
 	})
-	local get, set = createSignal(0)
-	local disposeA = createEffect(function(scope)
+	local get, set = Signals.createSignal(0)
+	local disposeA = Signals.createEffect(function(scope)
 		get(scope)
 	end)
-	local disposeB = createEffect(function(scope)
+	local disposeB = Signals.createEffect(function(scope)
 		get(scope)
 	end)
 	set(1)
@@ -112,8 +109,8 @@ it("reports signal sets and the number of notified observers", function()
 	expect(notified).toEqual({ 2, 0 })
 	Signals.setHooks(nil)
 	set(3)
-	expect(setCount).toEqual(2)
-	expect(notified).toEqual({ 2, 0 })
+	expect(setCount).toEqual(3)
+	expect(notified).toEqual({ 2, 0, 0 })
 end)
 local SignalsEffectCleanup = require(Packages.SignalsFlags).SignalsEffectCleanup
 
@@ -137,9 +134,9 @@ end)
 local RUNS = 10
 
 it("notifies without flushing inside an enclosing batch", function()
-	local get, set = createSignal(0, nil, nil, { flushOnSet = false })
+	local get, set = Signals.createSignal(0, nil, nil, { flushOnSet = false })
 	local observed = {}
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		table.insert(observed, get(scope))
 	end)
 
@@ -155,9 +152,9 @@ it("notifies without flushing inside an enclosing batch", function()
 end)
 
 it("leaves work pending when a no-flush signal is set outside a batch", function()
-	local get, set = createSignal(0, nil, nil, { flushOnSet = false })
+	local get, set = Signals.createSignal(0, nil, nil, { flushOnSet = false })
 	local observed = {}
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		table.insert(observed, get(scope))
 	end)
 	set(1)
@@ -168,7 +165,7 @@ it("leaves work pending when a no-flush signal is set outside a batch", function
 	dispose()
 end)
 it("allows a scope to decline observing a signal", function()
-	local get, set = createSignal(1)
+	local get, set = Signals.createSignal(1)
 	local observations = 0
 	local scope = function(_source)
 		observations += 1
@@ -183,8 +180,8 @@ it("allows a scope to decline observing a signal", function()
 end)
 
 it("allows a scope to decline observing a computed", function()
-	local get, set = createSignal(1)
-	local computed = createComputed(function(scope)
+	local get, set = Signals.createSignal(1)
+	local computed = Signals.createComputed(function(scope)
 		return get(scope) * 2
 	end)
 	local observations = 0
@@ -203,7 +200,7 @@ end)
 it("should execute an effect only once with no dependencies", function()
 	local count = 0
 
-	local dispose = createEffect(function(_scope)
+	local dispose = Signals.createEffect(function(_scope)
 		count += 1
 	end)
 
@@ -227,7 +224,7 @@ end)
 it("should be fine to call dispose multiple times", function()
 	local count = 0
 
-	local dispose = createEffect(function(_scope)
+	local dispose = Signals.createEffect(function(_scope)
 		count += 1
 	end)
 
@@ -259,9 +256,9 @@ end)
 
 it("should execute an effect when a dependency changes", function()
 	local count = 0
-	local get, set = createSignal(0)
+	local get, set = Signals.createSignal(0)
 
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		get(scope)
 		count += 1
 	end) -- effect should fire once
@@ -321,11 +318,11 @@ end)
 
 it("should support dynamic/changing dependencies", function()
 	local countA, countB = 0, 0
-	local getToggle, setToggle = createSignal(true)
-	local getA, setA = createSignal(0)
-	local getB, setB = createSignal(0)
+	local getToggle, setToggle = Signals.createSignal(true)
+	local getA, setA = Signals.createSignal(0)
+	local getB, setB = Signals.createSignal(0)
 
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		if getToggle(scope) then
 			countA += 1
 			getA(scope)
@@ -445,9 +442,9 @@ end)
 it("should execute effects once per state update for simple graphs", function()
 	local sum = 0
 
-	local getA, setA = createSignal(1)
-	local getB, setB = createSignal(2)
-	local getC, setC = createSignal(3)
+	local getA, setA = Signals.createSignal(1)
+	local getB, setB = Signals.createSignal(2)
+	local getC, setC = Signals.createSignal(3)
 
 	for i = 1, RUNS do
 		local function getPadding()
@@ -457,39 +454,39 @@ it("should execute effects once per state update for simple graphs", function()
 		task.wait()
 		expect(sum).toEqual(0 + getPadding())
 
-		local dispose1 = createEffect(function(scope)
+		local dispose1 = Signals.createEffect(function(scope)
 			sum = sum + getA(scope)
 		end)
-		local dispose2 = createEffect(function(scope)
+		local dispose2 = Signals.createEffect(function(scope)
 			sum = sum + getA(scope)
 		end)
-		local dispose3 = createEffect(function(scope)
+		local dispose3 = Signals.createEffect(function(scope)
 			sum = sum + getA(scope)
 		end)
 
 		task.wait()
 		expect(sum).toEqual(3 + getPadding())
 
-		local dispose4 = createEffect(function(scope)
+		local dispose4 = Signals.createEffect(function(scope)
 			sum = sum + getB(scope)
 		end)
-		local dispose5 = createEffect(function(scope)
+		local dispose5 = Signals.createEffect(function(scope)
 			sum = sum + getB(scope)
 		end)
-		local dispose6 = createEffect(function(scope)
+		local dispose6 = Signals.createEffect(function(scope)
 			sum = sum + getB(scope)
 		end)
 
 		task.wait()
 		expect(sum).toEqual(9 + getPadding())
 
-		local dispose7 = createEffect(function(scope)
+		local dispose7 = Signals.createEffect(function(scope)
 			sum = sum + getC(scope)
 		end)
-		local dispose8 = createEffect(function(scope)
+		local dispose8 = Signals.createEffect(function(scope)
 			sum = sum + getC(scope)
 		end)
-		local dispose9 = createEffect(function(scope)
+		local dispose9 = Signals.createEffect(function(scope)
 			sum = sum + getC(scope)
 		end)
 
@@ -536,29 +533,29 @@ end)
 it("should execute effects once per state update for complex graphs (with effect batching enabled)", function()
 	local sum = 0
 
-	local getA, setA = createSignal(1)
-	local getB, setB = createSignal(2)
-	local getC, setC = createSignal(3)
+	local getA, setA = Signals.createSignal(1)
+	local getB, setB = Signals.createSignal(2)
+	local getC, setC = Signals.createSignal(3)
 
-	local getD = createComputed(function(scope)
+	local getD = Signals.createComputed(function(scope)
 		return getA(scope) + getB(scope) + getC(scope)
 	end)
-	local getE = createComputed(function(scope)
+	local getE = Signals.createComputed(function(scope)
 		return getA(scope) + getB(scope) + getC(scope) + getD(scope)
 	end)
-	local getF = createComputed(function(scope)
+	local getF = Signals.createComputed(function(scope)
 		return getA(scope) + getB(scope) + getC(scope) + getD(scope) + getE(scope)
 	end)
-	local getG = createComputed(function(scope)
+	local getG = Signals.createComputed(function(scope)
 		return getE(scope) + getF(scope)
 	end)
-	local getH = createComputed(function(scope)
+	local getH = Signals.createComputed(function(scope)
 		return getF(scope) + getG(scope)
 	end)
-	local getI = createComputed(function(scope)
+	local getI = Signals.createComputed(function(scope)
 		return getF(scope) + getG(scope) + getA(scope)
 	end)
-	local getJ = createComputed(function(scope)
+	local getJ = Signals.createComputed(function(scope)
 		return getF(scope) + getH(scope) + getD(scope) + getI(scope)
 	end) -- J = 151
 
@@ -567,13 +564,13 @@ it("should execute effects once per state update for complex graphs (with effect
 			return ((3 * 151) + (3 * 177)) * (i - 1)
 		end
 
-		local dispose1 = createEffect(function(scope)
+		local dispose1 = Signals.createEffect(function(scope)
 			sum = sum + getJ(scope)
 		end)
-		local dispose2 = createEffect(function(scope)
+		local dispose2 = Signals.createEffect(function(scope)
 			sum = sum + getJ(scope)
 		end)
-		local dispose3 = createEffect(function(scope)
+		local dispose3 = Signals.createEffect(function(scope)
 			sum = sum + getJ(scope)
 		end)
 
@@ -613,29 +610,29 @@ end)
 it("should execute effects once per state update for complex graphs", function()
 	local sum = 0
 
-	local getA, setA = createSignal(1)
-	local getB, setB = createSignal(2)
-	local getC, setC = createSignal(3)
+	local getA, setA = Signals.createSignal(1)
+	local getB, setB = Signals.createSignal(2)
+	local getC, setC = Signals.createSignal(3)
 
-	local getD = createComputed(function(scope)
+	local getD = Signals.createComputed(function(scope)
 		return getA(scope) + getB(scope) + getC(scope)
 	end)
-	local getE = createComputed(function(scope)
+	local getE = Signals.createComputed(function(scope)
 		return getA(scope) + getB(scope) + getC(scope) + getD(scope)
 	end)
-	local getF = createComputed(function(scope)
+	local getF = Signals.createComputed(function(scope)
 		return getA(scope) + getB(scope) + getC(scope) + getD(scope) + getE(scope)
 	end)
-	local getG = createComputed(function(scope)
+	local getG = Signals.createComputed(function(scope)
 		return getE(scope) + getF(scope)
 	end)
-	local getH = createComputed(function(scope)
+	local getH = Signals.createComputed(function(scope)
 		return getF(scope) + getG(scope)
 	end)
-	local getI = createComputed(function(scope)
+	local getI = Signals.createComputed(function(scope)
 		return getF(scope) + getG(scope) + getA(scope)
 	end)
-	local getJ = createComputed(function(scope)
+	local getJ = Signals.createComputed(function(scope)
 		return getF(scope) + getH(scope) + getD(scope) + getI(scope)
 	end) -- J = 151
 
@@ -644,13 +641,13 @@ it("should execute effects once per state update for complex graphs", function()
 			return ((3 * 151) + (3 * 177) + (3 * 202) + (3 * 177)) * (i - 1)
 		end
 
-		local dispose1 = createEffect(function(scope)
+		local dispose1 = Signals.createEffect(function(scope)
 			sum = sum + getJ(scope)
 		end)
-		local dispose2 = createEffect(function(scope)
+		local dispose2 = Signals.createEffect(function(scope)
 			sum = sum + getJ(scope)
 		end)
-		local dispose3 = createEffect(function(scope)
+		local dispose3 = Signals.createEffect(function(scope)
 			sum = sum + getJ(scope)
 		end)
 
@@ -690,11 +687,11 @@ end)
 
 -- From: https://fluff.blog/2024/07/14/glitches-in-dynamic-reactive-graphs.html
 it("should correctly handle processing updates for dynamic graphs", function()
-	local getHasSubGraph, setHasSubGraph = createSignal(true)
+	local getHasSubGraph, setHasSubGraph = Signals.createSignal(true)
 
-	local getOuter = createComputed(function(scope): Signals.getter<boolean>?
+	local getOuter = Signals.createComputed(function(scope): Signals.getter<boolean>?
 		if getHasSubGraph(scope) then
-			return createComputed(function(innerScope)
+			return Signals.createComputed(function(innerScope)
 				return getHasSubGraph(innerScope)
 			end)
 		else
@@ -706,7 +703,7 @@ it("should correctly handle processing updates for dynamic graphs", function()
 	local innerIsTrue = 0
 	local innerIsFalse = 0
 
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		local getInner = getOuter(scope)
 		if getInner == nil then
 			outerIsNil += 1
@@ -740,10 +737,10 @@ it("should correctly handle processing updates for dynamic graphs", function()
 end)
 
 it("should support nested ephemeral signals", function()
-	local getOuterEnabled, setOuterEnabled = createSignal(false)
+	local getOuterEnabled, setOuterEnabled = Signals.createSignal(false)
 
-	local getEnabled = createComputed(function(scope)
-		local getInnerEnabled = createComputed(function(innerScope)
+	local getEnabled = Signals.createComputed(function(scope)
+		local getInnerEnabled = Signals.createComputed(function(innerScope)
 			return getOuterEnabled(innerScope)
 		end)
 		return getInnerEnabled(scope)
@@ -762,10 +759,10 @@ it("should support nested ephemeral signals", function()
 end)
 
 it("should not compute until first read", function()
-	local getSignal, setSignal = createSignal(1)
+	local getSignal, setSignal = Signals.createSignal(1)
 	local computeCount = 0
 
-	local getComputed = createComputed(function(scope)
+	local getComputed = Signals.createComputed(function(scope)
 		computeCount += 1
 		return getSignal(scope) * 2
 	end)
@@ -782,17 +779,17 @@ it("should not compute until first read", function()
 end)
 
 it("should handle setting signals inside effects", function()
-	local getSignalA, setSignalA = createSignal(0)
-	local getSignalB, setSignalB = createSignal(0)
+	local getSignalA, setSignalA = Signals.createSignal(0)
+	local getSignalB, setSignalB = Signals.createSignal(0)
 	local effectACount = 0
 	local effectBCount = 0
 
-	local dispose2 = createEffect(function(scope)
+	local dispose2 = Signals.createEffect(function(scope)
 		getSignalB(scope)
 		effectBCount += 1
 	end)
 
-	local dispose1 = createEffect(function(scope)
+	local dispose1 = Signals.createEffect(function(scope)
 		local val = getSignalA(scope)
 		effectACount += 1
 		if val > 0 then
@@ -815,18 +812,18 @@ it("should handle setting signals inside effects", function()
 end)
 
 it("should support chained signal updates across effects", function()
-	local getA, setA = createSignal(0)
-	local getB, setB = createSignal(0)
-	local getC, setC = createSignal(0)
+	local getA, setA = Signals.createSignal(0)
+	local getB, setB = Signals.createSignal(0)
+	local getC, setC = Signals.createSignal(0)
 
-	local dispose1 = createEffect(function(scope)
+	local dispose1 = Signals.createEffect(function(scope)
 		local val = getA(scope)
 		if val > 0 then
 			setB(val + 1)
 		end
 	end)
 
-	local dispose2 = createEffect(function(scope)
+	local dispose2 = Signals.createEffect(function(scope)
 		local val = getB(scope)
 		if val > 0 then
 			setC(val + 1)
@@ -849,10 +846,10 @@ it("should support chained signal updates across effects", function()
 end)
 
 it("should handle reading same signal multiple times in one scope", function()
-	local getSignal, setSignal = createSignal(1)
+	local getSignal, setSignal = Signals.createSignal(1)
 	local count = 0
 
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		local _a = getSignal(scope)
 		local _b = getSignal(scope)
 		local _c = getSignal(scope)
@@ -870,24 +867,24 @@ it("should handle reading same signal multiple times in one scope", function()
 end)
 
 it("should handle multiple effects depending on same computed", function()
-	local get, set = createSignal(1)
-	local getComputed = createComputed(function(scope)
+	local get, set = Signals.createSignal(1)
+	local getComputed = Signals.createComputed(function(scope)
 		return get(scope) * 2
 	end)
 
 	local count1, count2, count3 = 0, 0, 0
 
-	local dispose1 = createEffect(function(scope)
+	local dispose1 = Signals.createEffect(function(scope)
 		getComputed(scope)
 		count1 += 1
 	end)
 
-	local dispose2 = createEffect(function(scope)
+	local dispose2 = Signals.createEffect(function(scope)
 		getComputed(scope)
 		count2 += 1
 	end)
 
-	local dispose3 = createEffect(function(scope)
+	local dispose3 = Signals.createEffect(function(scope)
 		getComputed(scope)
 		count3 += 1
 	end)
@@ -912,7 +909,7 @@ it("should lazily initialize signals with function values", function()
 	local initCount = 0
 	local argumentCount = -1
 
-	local get, set = createSignal(function(...)
+	local get, set = Signals.createSignal(function(...)
 		initCount += 1
 		argumentCount = select("#", ...)
 		return 100
@@ -934,7 +931,7 @@ it("should lazily initialize signals with function values", function()
 end)
 
 it("should pass the stored value to a functional update", function()
-	local get, set = createSignal(41)
+	local get, set = Signals.createSignal(41)
 	local received: number? = nil
 
 	set(function(previous)
@@ -948,10 +945,10 @@ end)
 
 it("should handle table values with reference equality", function()
 	local table1 = { value = 1 }
-	local getSignal, setSignal = createSignal(table1)
+	local getSignal, setSignal = Signals.createSignal(table1)
 	local count = 0
 
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		getSignal(scope)
 		count += 1
 	end)
@@ -976,11 +973,11 @@ it("should handle table values with reference equality", function()
 end)
 
 it("should recompute only when dependencies actually change", function()
-	local getSignalA, setSignalA = createSignal(1)
-	local getSignalB, setSignalB = createSignal(2)
+	local getSignalA, setSignalA = Signals.createSignal(1)
+	local getSignalB, setSignalB = Signals.createSignal(2)
 	local computeCount = 0
 
-	local getComputed = createComputed(function(scope)
+	local getComputed = Signals.createComputed(function(scope)
 		computeCount += 1
 		return getSignalA(scope) + getSignalB(scope)
 	end)
@@ -1002,16 +999,16 @@ it("should recompute only when dependencies actually change", function()
 end)
 
 it("should handle reading signals after all effects are disposed", function()
-	local getSignalA, setSignalA = createSignal(1)
-	local getSignalB, setSignalB = createSignal(2)
+	local getSignalA, setSignalA = Signals.createSignal(1)
+	local getSignalB, setSignalB = Signals.createSignal(2)
 	local count = 0
 
-	local dispose1 = createEffect(function(scope)
+	local dispose1 = Signals.createEffect(function(scope)
 		getSignalA(scope)
 		count += 1
 	end)
 
-	local dispose2 = createEffect(function(scope)
+	local dispose2 = Signals.createEffect(function(scope)
 		getSignalB(scope)
 		count += 1
 	end)
@@ -1040,12 +1037,12 @@ it("should handle reading signals after all effects are disposed", function()
 end)
 
 it("should handle nested batch calls", function()
-	local getA, setA = createSignal(1)
-	local getB, setB = createSignal(2)
-	local getC, setC = createSignal(3)
+	local getA, setA = Signals.createSignal(1)
+	local getB, setB = Signals.createSignal(2)
+	local getC, setC = Signals.createSignal(3)
 	local count = 0
 
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		getA(scope)
 		getB(scope)
 		getC(scope)
@@ -1082,8 +1079,8 @@ it("reports a scopeless read in an effect once per call site", function()
 		end,
 	})
 
-	local get = createSignal(1)
-	local getTick, setTick = createSignal(0)
+	local get = Signals.createSignal(1)
+	local getTick, setTick = Signals.createSignal(0)
 
 	get(false) -- deliberate, so nothing is reported
 	expect(#reported).toEqual(0)
@@ -1091,7 +1088,7 @@ it("reports a scopeless read in an effect once per call site", function()
 	get(nil) -- outside a reactive body, so no report
 	expect(#reported).toEqual(0)
 
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		getTick(scope)
 		get(nil)
 	end)
@@ -1107,8 +1104,8 @@ end)
 
 it("exposes requested signal and computed debug state", function()
 	Signals.configure({ showInternals = true })
-	local get, set = createSignal(1, nil, "source")
-	local computed = createComputed(function(scope)
+	local get, set = Signals.createSignal(1, nil, "source")
+	local computed = Signals.createComputed(function(scope)
 		return get(scope) * 2
 	end, nil, "derived")
 	expect(Signals.getDebugState(get).name).toEqual("source")
@@ -1120,16 +1117,49 @@ it("exposes requested signal and computed debug state", function()
 	expect(Signals.getDebugState(get).value).toEqual(2)
 	expect(Signals.getDebugState(computed).value).toEqual(4)
 	Signals.configure({ showInternals = false })
-	local plain = createSignal(0)
+	local plain = Signals.createSignal(0)
 	expect(Signals.getDebugState(plain)).toEqual(nil)
+end)
+
+it("runs returned cleanup when explicitly enabled", function()
+	local get, set = Signals.createSignal(0)
+	local order = {}
+	local dispose = Signals.createEffect(function(scope)
+		local value = get(scope)
+		table.insert(order, `run {value}`)
+		return function()
+			table.insert(order, `cleanup {value}`)
+		end
+	end, nil, nil, { cleanup = true })
+
+	set(1)
+	task.wait()
+	dispose()
+	expect(order).toEqual({ "run 0", "cleanup 0", "run 1", "cleanup 1" })
+end)
+
+it("ignores returned cleanup when explicitly disabled", function()
+	local get, set = Signals.createSignal(0)
+	local cleanupCount = 0
+	local dispose = Signals.createEffect(function(scope)
+		get(scope)
+		return function()
+			cleanupCount += 1
+		end
+	end, nil, nil, { cleanup = false })
+
+	set(1)
+	task.wait()
+	dispose()
+	expect(cleanupCount).toEqual(0)
 end)
 
 if SignalsEffectCleanup then
 	it("should run a returned cleanup before the next run of the effect", function()
-		local get, set = createSignal(0)
+		local get, set = Signals.createSignal(0)
 		local order = {}
 
-		local dispose = createEffect(function(scope)
+		local dispose = Signals.createEffect(function(scope)
 			local value = get(scope)
 			table.insert(order, `run {value}`)
 			return function()
@@ -1151,7 +1181,7 @@ if SignalsEffectCleanup then
 	it("should run the last cleanup on dispose", function()
 		local cleanupCount = 0
 
-		local dispose = createEffect(function(_scope)
+		local dispose = Signals.createEffect(function(_scope)
 			return function()
 				cleanupCount += 1
 			end
@@ -1168,10 +1198,10 @@ if SignalsEffectCleanup then
 	end)
 
 	it("should keep running after a cleanup errors", function()
-		local get, set = createSignal(0)
+		local get, set = Signals.createSignal(0)
 		local runCount = 0
 
-		local dispose = createEffect(function(scope)
+		local dispose = Signals.createEffect(function(scope)
 			get(scope)
 			runCount += 1
 			return function()
@@ -1191,10 +1221,10 @@ if SignalsEffectCleanup then
 	end)
 
 	it("runs a returned cleanup when an effect disposes itself", function()
-		local get, set = createSignal(0)
+		local get, set = Signals.createSignal(0)
 		local cleanupCount = 0
 		local dispose: () -> ()
-		dispose = createEffect(function(scope)
+		dispose = Signals.createEffect(function(scope)
 			if get(scope) == 1 then
 				dispose()
 			end
@@ -1208,7 +1238,7 @@ if SignalsEffectCleanup then
 else
 	it("ignores returned cleanup functions while the rollout flag is off", function()
 		local called = false
-		local dispose = createEffect(function(_scope)
+		local dispose = Signals.createEffect(function(_scope)
 			return function()
 				called = true
 			end
@@ -1220,14 +1250,14 @@ end
 
 it("requires an external scheduler to defer effect work", function()
 	expect(function()
-		createEffect(function(_scope) end, function(work)
+		Signals.createEffect(function(_scope) end, function(work)
 			work()
 		end)
 	end).toThrow("scheduleWork must defer")
 end)
 
 it("should defer every run, including the first, to an external scheduler", function()
-	local get, set = createSignal(0)
+	local get, set = Signals.createSignal(0)
 	local queued = {}
 	local runCount = 0
 
@@ -1243,7 +1273,7 @@ it("should defer every run, including the first, to an external scheduler", func
 		end
 	end
 
-	local dispose = createEffect(function(scope)
+	local dispose = Signals.createEffect(function(scope)
 		get(scope)
 		runCount += 1
 	end, scheduleWork)

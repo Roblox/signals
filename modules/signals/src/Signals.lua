@@ -4,6 +4,7 @@ local SignalsFlags = require(Packages.SignalsFlags)
 local SignalsEffectCleanup = SignalsFlags.SignalsEffectCleanup
 local SignalsCompactSignal = SignalsFlags.SignalsCompactSignal
 local SignalsCompactComputed = SignalsFlags.SignalsCompactComputed
+local SignalsCompactEffect = SignalsFlags.SignalsCompactEffect
 local flush = SignalsScheduler.flush
 local schedule = SignalsScheduler.schedule
 
@@ -980,12 +981,177 @@ local function createEffect(
 	return dispose
 end
 
+--[[
+	Compact createEffect: one state array + 2 retained closures (`dispose` and `observer`,
+	with `process` created lazily on first notification) instead of 8 closures + a `sources`
+	hash table per effect. Reuses `sharedScope` and the inline single-source slot so
+	1-source effects (e.g. SignalsReact hooks) allocate no sources table.
+]]
+local E_VERSION = 1 -- -1 until initialized, then os.clock()
+local E_FLAGS = 2 -- bit 1: scheduled, bit 2: disposed
+local E_EFFECT = 3
+local E_SOURCES = 4 -- nil | source | { [source]: true }
+local E_CLEANUP = 5
+local E_OBSERVER = 6
+local E_PROCESS = 7 -- lazy notification callback
+local E_SCHEDULE_WORK = 8
+local E_DEBUG_NAME = 9
+
+local E_FLAG_SCHEDULED = 1
+local E_FLAG_DISPOSED = 2
+
+local function runCompactCleanup(state: { any })
+	local cleanup = state[E_CLEANUP]
+	if cleanup then
+		state[E_CLEANUP] = nil
+		local ok, err: any = xpcall(cleanup, debug.traceback)
+		if not ok then
+			local debugName = state[E_DEBUG_NAME]
+			warn(`Signals: effect cleanup errored{if debugName then ` in '{debugName}'` else ""}: {err}`)
+		end
+	end
+end
+
+local function runCompactEffect(state: { any })
+	runCompactCleanup(state)
+	local obs = state[E_OBSERVER]
+	local effect = state[E_EFFECT]
+	local result
+	if hooksInstalled then
+		local startedAt = beginEffectRun()
+		local ok, value = xpcall(function()
+			return callWithSharedScope(effect, state, E_SOURCES, obs)
+		end, debug.traceback)
+		endEffectRun(startedAt, state[E_DEBUG_NAME])
+		if not ok then
+			error(value, 0)
+		end
+		result = value
+	else
+		result = callWithSharedScope(effect, state, E_SOURCES, obs)
+	end
+	if SignalsEffectCleanup and typeof(result) == "function" then
+		state[E_CLEANUP] = result
+		if bit32.btest(state[E_FLAGS], E_FLAG_DISPOSED) then
+			runCompactCleanup(state)
+		end
+	end
+end
+
+local function processCompactEffect(state: { any })
+	if bit32.btest(state[E_FLAGS], E_FLAG_DISPOSED) then
+		return
+	end
+	state[E_FLAGS] = bit32.band(state[E_FLAGS], bit32.bnot(E_FLAG_SCHEDULED))
+	local version = state[E_VERSION]
+	if version < 0 then
+		runCompactEffect(state)
+		state[E_VERSION] = os.clock()
+		return
+	end
+	local sources = state[E_SOURCES]
+	local changed = false
+	if type(sources) == "function" then
+		changed = sources() > version
+	elseif sources ~= nil then
+		for parentSource in sources do
+			if parentSource() > version then
+				changed = true
+				break
+			end
+		end
+	end
+	if changed then
+		disconnectSourceSlot(state, E_SOURCES, state[E_OBSERVER])
+		runCompactEffect(state)
+		state[E_VERSION] = os.clock()
+		return
+	end
+	local obs = state[E_OBSERVER]
+	if type(sources) == "function" then
+		sources(obs)
+	elseif sources ~= nil then
+		for parentSource in sources do
+			parentSource(obs)
+		end
+	end
+end
+
+local function enqueueCompactExternal(state: { any })
+	local returned = false
+	local scheduleWork = state[E_SCHEDULE_WORK] :: (work) -> ()
+	local ok, err: any = xpcall(function()
+		scheduleWork(function()
+			assert(returned, "Signals: scheduleWork must defer effect work")
+			processCompactEffect(state)
+		end)
+	end, debug.traceback)
+	returned = true
+	if not ok then
+		state[E_FLAGS] = bit32.band(state[E_FLAGS], bit32.bnot(E_FLAG_SCHEDULED))
+		error(err, 0)
+	end
+end
+
+local function notifyCompactEffect(state: { any })
+	local flags = state[E_FLAGS]
+	if flags == 0 then
+		state[E_FLAGS] = E_FLAG_SCHEDULED
+		if state[E_SCHEDULE_WORK] then
+			enqueueCompactExternal(state)
+		else
+			local process = state[E_PROCESS]
+			if process == nil then
+				process = function()
+					processCompactEffect(state)
+				end
+				state[E_PROCESS] = process
+			end
+			schedule(process)
+		end
+	end
+end
+
+local function createCompactEffect(
+	effect: (scope) -> ...(() -> ()),
+	scheduleWork: ((work) -> ())?,
+	debugName: string?
+): dispose
+	local state: { any }
+	if scheduleWork == nil and debugName == nil then
+		state = { -1, 0, effect, nil, nil, nil, nil }
+	else
+		state = { -1, 0, effect, nil, nil, nil, nil, scheduleWork, debugName }
+	end
+
+	local function obs()
+		notifyCompactEffect(state)
+	end
+	state[E_OBSERVER] = obs
+
+	local function dispose()
+		state[E_FLAGS] = bit32.bor(state[E_FLAGS], E_FLAG_DISPOSED)
+		runCompactCleanup(state)
+		disconnectSourceSlot(state, E_SOURCES, obs)
+	end
+
+	if scheduleWork then
+		state[E_FLAGS] = E_FLAG_SCHEDULED
+		enqueueCompactExternal(state)
+	else
+		runCompactEffect(state)
+		state[E_VERSION] = os.clock()
+	end
+
+	return dispose
+end
+
 return {
 	createSignal = (if SignalsCompactSignal then createCompactSignal else createSignal) :: typeof(createSignal),
 	createComputed = (
 			if SignalsCompactComputed then createCompactComputed else createComputed
 		) :: typeof(createComputed),
-	createEffect = createEffect,
+	createEffect = (if SignalsCompactEffect then createCompactEffect else createEffect) :: typeof(createEffect),
 
 	configure = configure,
 	getDebugState = getDebugState,

@@ -16,8 +16,15 @@ end, function()
 	return true
 end)
 
+local _, SignalsCompactComputed = xpcall(function()
+	return game:DefineFastFlag("SignalsCompactComputed", false)
+end, function()
+	return true
+end)
+
 return {
 	SignalsSchedulerResetStateAfterErrors = SignalsSchedulerResetStateAfterErrors,
 	SignalsEffectCleanup = SignalsEffectCleanup,
 	SignalsCompactSignal = SignalsCompactSignal,
+	SignalsCompactComputed = SignalsCompactComputed,
 }

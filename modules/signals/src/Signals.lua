@@ -1,7 +1,9 @@
 local Packages = script.Parent.Parent
 local SignalsScheduler = require(Packages.SignalsScheduler)
-local SignalsEffectCleanup = require(Packages.SignalsFlags).SignalsEffectCleanup
-local SignalsCompactSignal = require(Packages.SignalsFlags).SignalsCompactSignal
+local SignalsFlags = require(Packages.SignalsFlags)
+local SignalsEffectCleanup = SignalsFlags.SignalsEffectCleanup
+local SignalsCompactSignal = SignalsFlags.SignalsCompactSignal
+local SignalsCompactComputed = SignalsFlags.SignalsCompactComputed
 local flush = SignalsScheduler.flush
 local schedule = SignalsScheduler.schedule
 
@@ -596,6 +598,259 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 end
 
 --[[
+	Compact createComputed: one state array shared across module-level helpers instead
+	of 10 closures and 2 hash tables per instance. Downstream `observers` and `source`
+	are created only when another computed or effect subscribes, and the common
+	1-source case stores that source function inline rather than allocating a table.
+	A shared module-level `scope` avoids retaining a scope closure per computed while
+	preserving nested evaluation via local stack variables.
+]]
+local activeScopeState: { any }? = nil
+local activeScopeSlot = 0
+local activeScopeObserver: observer = nil :: any
+
+local function sharedScope(parentSource: source): observer
+	local state = activeScopeState :: { any }
+	local slot = activeScopeSlot
+	local sources = state[slot]
+	if sources == nil then
+		state[slot] = parentSource
+	elseif sources ~= parentSource then
+		if type(sources) == "function" then
+			state[slot] = { [sources] = true, [parentSource] = true }
+		else
+			sources[parentSource] = true
+		end
+	end
+	return activeScopeObserver
+end
+
+local function callWithSharedScope(fn: (scope) -> any, state: { any }, slot: number, obs: observer): any
+	local prevState, prevSlot, prevObs = activeScopeState, activeScopeSlot, activeScopeObserver
+	activeScopeState, activeScopeSlot, activeScopeObserver = state, slot, obs
+	local ok, result
+	if not warnScopelessReads and not validationEnabled then
+		ok, result = pcall(fn, sharedScope)
+	else
+		ok, result = pcall(evaluateWithScope, fn, sharedScope)
+	end
+	activeScopeState, activeScopeSlot, activeScopeObserver = prevState, prevSlot, prevObs
+	if not ok then
+		error(result, 0)
+	end
+	return result
+end
+
+local function disconnectSourceSlot(state: { any }, slot: number, obs: observer)
+	local sources = state[slot]
+	if sources ~= nil then
+		if type(sources) == "function" then
+			sources(obs, true)
+			state[slot] = nil
+		else
+			for parentSource in sources do
+				parentSource(obs, true)
+			end
+			table.clear(sources)
+		end
+	end
+end
+
+local C_ABS_VERSION = 1 -- -1 until initialized, then os.clock()
+local C_VALUE = 2
+local C_CACHED_VERSION = 3
+local C_STALE = 4
+local C_COMPUTED = 5
+local C_SOURCES = 6 -- nil | source | { [source]: true }
+local C_OBSERVERS = 7 -- nil | weak set (allocated on first downstream observer)
+local C_OBSERVER = 8 -- nil until initialized
+local C_SOURCE = 9 -- nil until first downstream observer
+local C_EQUALS = 10 -- nil when defaultEquals
+local C_DEBUG_STATE = 11 -- nil unless showInternals
+
+local function notifyCompactComputedObservers(state: { any })
+	local observers = state[C_OBSERVERS]
+	if observers then
+		for childObserver in observers do
+			childObserver()
+		end
+		table.clear(observers)
+	end
+end
+
+local function markCompactComputedStale(state: { any })
+	if not state[C_STALE] then
+		state[C_STALE] = true
+		notifyCompactComputedObservers(state)
+	end
+end
+
+local function evaluateCompactComputed(state: { any }): any
+	local obs = state[C_OBSERVER]
+	if obs == nil then
+		obs = function()
+			markCompactComputedStale(state)
+		end
+		state[C_OBSERVER] = obs
+	end
+	local computed = state[C_COMPUTED]
+	if not hooksInstalled then
+		return callWithSharedScope(computed, state, C_SOURCES, obs)
+	end
+	local startedAt = beginComputedEval()
+	local ok, result = xpcall(function()
+		return callWithSharedScope(computed, state, C_SOURCES, obs)
+	end, debug.traceback)
+	endComputedEval(startedAt)
+	if not ok then
+		error(result, 0)
+	end
+	return result
+end
+
+local function ensureCompactComputedInitialized(state: { any })
+	if state[C_ABS_VERSION] < 0 then
+		state[C_ABS_VERSION] = 0
+		local value = evaluateCompactComputed(state)
+		local now = os.clock()
+		state[C_VALUE] = value
+		state[C_ABS_VERSION] = now
+		state[C_CACHED_VERSION] = now
+		local debugState = state[C_DEBUG_STATE]
+		if debugState then
+			debugState.version = now
+			debugState.value = value
+		end
+	end
+end
+
+local function flushCompactComputed(state: { any })
+	if not state[C_STALE] then
+		return
+	end
+	state[C_STALE] = false
+	local sources = state[C_SOURCES]
+	local absoluteVersion = state[C_ABS_VERSION]
+	local changed = false
+	if type(sources) == "function" then
+		changed = sources() > absoluteVersion
+	elseif sources ~= nil then
+		for parentSource in sources do
+			if parentSource() > absoluteVersion then
+				changed = true
+				break
+			end
+		end
+	end
+	if changed then
+		disconnectSourceSlot(state, C_SOURCES, state[C_OBSERVER])
+		local newValue = evaluateCompactComputed(state)
+		local now = os.clock()
+		state[C_ABS_VERSION] = now
+		local customEquals = state[C_EQUALS]
+		local isSame = if customEquals == nil
+			then state[C_VALUE] == newValue
+			else callUserSpace(customEquals, state[C_VALUE], newValue)
+		if not isSame then
+			state[C_VALUE] = newValue
+			state[C_CACHED_VERSION] = now
+			local debugState = state[C_DEBUG_STATE]
+			if debugState then
+				debugState.version = now
+				debugState.value = newValue
+			end
+		end
+		return
+	end
+	local obs = state[C_OBSERVER]
+	if type(sources) == "function" then
+		sources(obs)
+	elseif sources ~= nil then
+		for parentSource in sources do
+			parentSource(obs)
+		end
+	end
+end
+
+local function compactComputedObservers(state: { any }): set<observer>
+	local observers = state[C_OBSERVERS]
+	if observers == nil then
+		observers = createWeakSet({})
+		state[C_OBSERVERS] = observers
+	end
+	return observers
+end
+
+local function compactComputedSource(state: { any }): source
+	local existing = state[C_SOURCE]
+	if existing then
+		return existing
+	end
+	local function source(childObserver: observer?, delete: true?)
+		if childObserver ~= nil then
+			if delete then
+				local observers = state[C_OBSERVERS]
+				if observers then
+					observers[childObserver] = nil
+				end
+			else
+				compactComputedObservers(state)[childObserver] = true
+			end
+			return 0
+		else
+			flushCompactComputed(state)
+			return state[C_CACHED_VERSION]
+		end
+	end
+	state[C_SOURCE] = source
+	return source
+end
+
+-- Separate function so reportScopelessRead sees the same stack depth as createComputed
+local function connectCompactComputedToScope(state: { any }, requestor: scope | false | nil)
+	if requestor then
+		local childObserver = requestor(compactComputedSource(state))
+		if childObserver ~= nil then
+			compactComputedObservers(state)[childObserver] = true
+		end
+	elseif requestor == nil and warnScopelessReads and activeEvaluationDepth > 0 then
+		reportScopelessRead()
+	end
+end
+
+local function createCompactComputed<T>(computed: (scope) -> T, equals: equals<T>?, debugName: string?): getter<T>
+	local debugState: any = if showInternals then { name = debugName, version = 0 } else nil
+	local state: { any }
+	if equals == nil and debugState == nil then
+		state = { -1, nil, 0, false, computed, nil, nil, nil, nil }
+	else
+		state = { -1, nil, 0, false, computed, nil, nil, nil, nil, equals, debugState }
+	end
+
+	local function getter(requestor: scope | false | nil): T
+		if state[C_ABS_VERSION] < 0 then
+			ensureCompactComputedInitialized(state)
+		elseif state[C_STALE] then
+			flushCompactComputed(state)
+		end
+		if requestor then
+			local childObserver = requestor(state[C_SOURCE] or compactComputedSource(state))
+			if childObserver ~= nil then
+				(state[C_OBSERVERS] or compactComputedObservers(state))[childObserver] = true
+			end
+		elseif requestor == nil and warnScopelessReads and activeEvaluationDepth > 0 then
+			connectCompactComputedToScope(state, nil)
+		end
+		return state[C_VALUE]
+	end
+
+	if debugState then
+		debugStates[getter] = debugState
+	end
+	return getter
+end
+
+--[[
 	An effect may return a cleanup function, which runs before the next run of the
 	body and once more on dispose.
 
@@ -745,7 +1000,9 @@ end
 
 return {
 	createSignal = (if SignalsCompactSignal then createCompactSignal else createSignal) :: typeof(createSignal),
-	createComputed = createComputed,
+	createComputed = (
+			if SignalsCompactComputed then createCompactComputed else createComputed
+		) :: typeof(createComputed),
 	createEffect = createEffect,
 
 	configure = configure,

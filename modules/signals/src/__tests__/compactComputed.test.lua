@@ -103,7 +103,7 @@ it("handles single-source to multi-source promotion and dynamic unsubscription",
 	expect(total(false)).toEqual(11)
 end)
 
-it("stays consistent across diamond graphs and restores sharedScope after a caught inner error", function()
+it("stays consistent across diamond graphs and keeps outer scope attribution inside nested computeds", function()
 	local getBase, setBase = createSignal(1)
 	local left = createComputed(function(scope)
 		return getBase(scope) + 1
@@ -116,8 +116,6 @@ it("stays consistent across diamond graphs and restores sharedScope after a caug
 		error("boom")
 	end)
 	local combined = createComputed(function(scope)
-		-- Trigger an uninitialized inner computed that throws, catch it, then keep
-		-- reading sibling sources through the same outer scope.
 		local ok = pcall(throwing, scope)
 		return (if ok then 100 else 0) + left(scope) + right(scope)
 	end)
@@ -126,6 +124,39 @@ it("stays consistent across diamond graphs and restores sharedScope after a caug
 	expect(combined(false)).toEqual(23)
 	setBase(3)
 	expect(combined(false)).toEqual(34)
+
+	-- An inner computed closing over an outer effect's scope must subscribe the outer
+	-- effect, not the inner computed, even when read with `false`.
+	local getX, setX = createSignal(1)
+	local seen = {}
+	local dispose = createEffect(function(outerScope)
+		local inner = createComputed(function()
+			return getX(outerScope) * 10
+		end)
+		table.insert(seen, inner(false))
+	end)
+	expect(seen).toEqual({ 10 })
+	setX(2)
+	setX(3)
+	expect(seen).toEqual({ 10, 20, 30 })
+	dispose()
+end)
+
+it("preserves user stack frames when a computed throws", function()
+	local function throwingHelper(depth: number): number
+		if depth > 0 then
+			return throwingHelper(depth - 1)
+		end
+		error("computed-boom")
+	end
+	local bad = createComputed(function()
+		return throwingHelper(1)
+	end)
+	local ok, trace = xpcall(function()
+		return bad(false)
+	end, debug.traceback)
+	expect(ok).toEqual(false)
+	expect(string.find(tostring(trace), "throwingHelper", 1, true) ~= nil).toEqual(true)
 end)
 
 it("invokes profiling hooks and records debug state", function()

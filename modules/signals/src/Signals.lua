@@ -600,18 +600,11 @@ end
 --[[
 	Compact createComputed: one state array shared across module-level helpers instead
 	of 10 closures and 2 hash tables per instance. Downstream `observers` and `source`
-	are created only when another computed or effect subscribes, and the common
-	1-source case stores that source function inline rather than allocating a table.
-	A shared module-level `scope` avoids retaining a scope closure per computed while
-	preserving nested evaluation via local stack variables.
+	are created only when another computed or effect subscribes, `observer` and `scope`
+	are created lazily on first evaluation, and the common 1-source case stores that
+	source function inline rather than allocating a table.
 ]]
-local activeScopeState: { any }? = nil
-local activeScopeSlot = 0
-local activeScopeObserver: observer = nil :: any
-
-local function sharedScope(parentSource: source): observer
-	local state = activeScopeState :: { any }
-	local slot = activeScopeSlot
+local function addSourceToSlot(state: { any }, slot: number, parentSource: source)
 	local sources = state[slot]
 	if sources == nil then
 		state[slot] = parentSource
@@ -622,23 +615,6 @@ local function sharedScope(parentSource: source): observer
 			sources[parentSource] = true
 		end
 	end
-	return activeScopeObserver
-end
-
-local function callWithSharedScope(fn: (scope) -> any, state: { any }, slot: number, obs: observer): any
-	local prevState, prevSlot, prevObs = activeScopeState, activeScopeSlot, activeScopeObserver
-	activeScopeState, activeScopeSlot, activeScopeObserver = state, slot, obs
-	local ok, result
-	if not warnScopelessReads and not validationEnabled then
-		ok, result = pcall(fn, sharedScope)
-	else
-		ok, result = pcall(evaluateWithScope, fn, sharedScope)
-	end
-	activeScopeState, activeScopeSlot, activeScopeObserver = prevState, prevSlot, prevObs
-	if not ok then
-		error(result, 0)
-	end
-	return result
 end
 
 local function disconnectSourceSlot(state: { any }, slot: number, obs: observer)
@@ -664,9 +640,10 @@ local C_COMPUTED = 5
 local C_SOURCES = 6 -- nil | source | { [source]: true }
 local C_OBSERVERS = 7 -- nil | weak set (allocated on first downstream observer)
 local C_OBSERVER = 8 -- nil until initialized
-local C_SOURCE = 9 -- nil until first downstream observer
-local C_EQUALS = 10 -- nil when defaultEquals
-local C_DEBUG_STATE = 11 -- nil unless showInternals
+local C_SCOPE = 9 -- nil until initialized (bound to this computed)
+local C_SOURCE = 10 -- nil until first downstream observer
+local C_EQUALS = 11 -- nil when defaultEquals
+local C_DEBUG_STATE = 12 -- nil unless showInternals
 
 local function notifyCompactComputedObservers(state: { any })
 	local observers = state[C_OBSERVERS]
@@ -686,20 +663,25 @@ local function markCompactComputedStale(state: { any })
 end
 
 local function evaluateCompactComputed(state: { any }): any
-	local obs = state[C_OBSERVER]
-	if obs == nil then
-		obs = function()
+	local scope = state[C_SCOPE]
+	if scope == nil then
+		local obs = function()
 			markCompactComputedStale(state)
 		end
+		scope = function(parentSource: source): observer
+			addSourceToSlot(state, C_SOURCES, parentSource)
+			return obs
+		end
 		state[C_OBSERVER] = obs
+		state[C_SCOPE] = scope
 	end
 	local computed = state[C_COMPUTED]
 	if not hooksInstalled then
-		return callWithSharedScope(computed, state, C_SOURCES, obs)
+		return evaluateWithScope(computed, scope)
 	end
 	local startedAt = beginComputedEval()
 	local ok, result = xpcall(function()
-		return callWithSharedScope(computed, state, C_SOURCES, obs)
+		return evaluateWithScope(computed, scope)
 	end, debug.traceback)
 	endComputedEval(startedAt)
 	if not ok then
@@ -822,9 +804,9 @@ local function createCompactComputed<T>(computed: (scope) -> T, equals: equals<T
 	local debugState: any = if showInternals then { name = debugName, version = 0 } else nil
 	local state: { any }
 	if equals == nil and debugState == nil then
-		state = { -1, nil, 0, false, computed, nil, nil, nil, nil }
+		state = { -1, nil, 0, false, computed, nil, nil, nil, nil, nil }
 	else
-		state = { -1, nil, 0, false, computed, nil, nil, nil, nil, equals, debugState }
+		state = { -1, nil, 0, false, computed, nil, nil, nil, nil, nil, equals, debugState }
 	end
 
 	local function getter(requestor: scope | false | nil): T

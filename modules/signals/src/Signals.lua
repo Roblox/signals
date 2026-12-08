@@ -982,10 +982,10 @@ local function createEffect(
 end
 
 --[[
-	Compact createEffect: one state array + 2 retained closures (`dispose` and `observer`,
-	with `process` created lazily on first notification) instead of 8 closures + a `sources`
-	hash table per effect. Reuses `sharedScope` and the inline single-source slot so
-	1-source effects (e.g. SignalsReact hooks) allocate no sources table.
+	Compact createEffect: one state array + retained `dispose`, `observer`, and `scope`
+	closures (with `process` created lazily on first notification) instead of 8 closures +
+	a `sources` hash table per effect. Reuses the inline single-source slot so 1-source
+	effects (e.g. SignalsReact hooks) allocate no sources table.
 ]]
 local E_VERSION = 1 -- -1 until initialized, then os.clock()
 local E_FLAGS = 2 -- bit 1: scheduled, bit 2: disposed
@@ -993,9 +993,10 @@ local E_EFFECT = 3
 local E_SOURCES = 4 -- nil | source | { [source]: true }
 local E_CLEANUP = 5
 local E_OBSERVER = 6
-local E_PROCESS = 7 -- lazy notification callback
-local E_SCHEDULE_WORK = 8
-local E_DEBUG_NAME = 9
+local E_SCOPE = 7 -- nil until first run (bound to this effect)
+local E_PROCESS = 8 -- lazy notification callback
+local E_SCHEDULE_WORK = 9
+local E_DEBUG_NAME = 10
 
 local E_FLAG_SCHEDULED = 1
 local E_FLAG_DISPOSED = 2
@@ -1014,13 +1015,21 @@ end
 
 local function runCompactEffect(state: { any })
 	runCompactCleanup(state)
-	local obs = state[E_OBSERVER]
+	local scope = state[E_SCOPE]
+	if scope == nil then
+		local obs = state[E_OBSERVER]
+		scope = function(parentSource: source): observer
+			addSourceToSlot(state, E_SOURCES, parentSource)
+			return obs
+		end
+		state[E_SCOPE] = scope
+	end
 	local effect = state[E_EFFECT]
 	local result
 	if hooksInstalled then
 		local startedAt = beginEffectRun()
 		local ok, value = xpcall(function()
-			return callWithSharedScope(effect, state, E_SOURCES, obs)
+			return evaluateWithScope(effect, scope)
 		end, debug.traceback)
 		endEffectRun(startedAt, state[E_DEBUG_NAME])
 		if not ok then
@@ -1028,7 +1037,7 @@ local function runCompactEffect(state: { any })
 		end
 		result = value
 	else
-		result = callWithSharedScope(effect, state, E_SOURCES, obs)
+		result = evaluateWithScope(effect, scope)
 	end
 	if SignalsEffectCleanup and typeof(result) == "function" then
 		state[E_CLEANUP] = result
@@ -1119,9 +1128,9 @@ local function createCompactEffect(
 ): dispose
 	local state: { any }
 	if scheduleWork == nil and debugName == nil then
-		state = { -1, 0, effect, nil, nil, nil, nil }
+		state = { -1, 0, effect, nil, nil, nil, nil, nil }
 	else
-		state = { -1, 0, effect, nil, nil, nil, nil, scheduleWork, debugName }
+		state = { -1, 0, effect, nil, nil, nil, nil, nil, scheduleWork, debugName }
 	end
 
 	local function obs()

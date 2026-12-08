@@ -123,6 +123,48 @@ it("invokes profiling hooks with debugName", function()
 	dispose()
 end)
 
+it("attributes reads to the explicit scope passed, including across nested effects", function()
+	local getX, setX = createSignal(1)
+	local outerRuns = 0
+	local innerRuns = 0
+	local disposeInner: (() -> ())? = nil
+	local disposeOuter = createEffect(function(outerScope)
+		outerRuns += 1
+		if not disposeInner then
+			disposeInner = createEffect(function()
+				innerRuns += 1
+				local _ = getX(outerScope)
+			end)
+		end
+	end)
+	expect(outerRuns).toEqual(1)
+	expect(innerRuns).toEqual(1)
+	setX(2)
+	expect(outerRuns).toEqual(2)
+	expect(innerRuns).toEqual(1)
+	if disposeInner then
+		disposeInner()
+	end
+	disposeOuter()
+end)
+
+it("preserves user stack frames when an effect throws", function()
+	local function throwingHelper(depth: number)
+		if depth > 0 then
+			throwingHelper(depth - 1)
+			return
+		end
+		error("effect-boom")
+	end
+	local ok, trace = xpcall(function()
+		createEffect(function()
+			throwingHelper(1)
+		end)
+	end, debug.traceback)
+	expect(ok).toEqual(false)
+	expect(string.find(tostring(trace), "throwingHelper", 1, true) ~= nil).toEqual(true)
+end)
+
 if SignalsFlags.SignalsEffectCleanup then
 	it("runs cleanup before re-runs and on dispose", function()
 		local get, set = createSignal(1)

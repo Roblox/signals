@@ -28,10 +28,17 @@ end, function()
 	return true
 end)
 
+local _, SignalsRecoverAfterErrors = xpcall(function()
+	return game:DefineFastFlag("SignalsRecoverAfterErrors", false)
+end, function()
+	return true
+end)
+
 return {
 	SignalsSchedulerResetStateAfterErrors = SignalsSchedulerResetStateAfterErrors,
 	SignalsEffectCleanup = SignalsEffectCleanup,
 	SignalsCompactSignal = SignalsCompactSignal,
 	SignalsCompactComputed = SignalsCompactComputed,
 	SignalsCompactEffect = SignalsCompactEffect,
+	SignalsRecoverAfterErrors = SignalsRecoverAfterErrors,
 }

@@ -5,6 +5,7 @@ local SignalsEffectCleanup = SignalsFlags.SignalsEffectCleanup
 local SignalsCompactSignal = SignalsFlags.SignalsCompactSignal
 local SignalsCompactComputed = SignalsFlags.SignalsCompactComputed
 local SignalsCompactEffect = SignalsFlags.SignalsCompactEffect
+local SignalsRecoverAfterErrors = SignalsFlags.SignalsRecoverAfterErrors
 local flush = SignalsScheduler.flush
 local schedule = SignalsScheduler.schedule
 
@@ -461,11 +462,63 @@ local function createCompactSignal<T>(
 	return getter, setter
 end
 
+local function evaluateComputedWithHooks(computed: (scope) -> any, scope: scope): any
+	local startedAt = beginComputedEval()
+	local ok, result = xpcall(function()
+		return evaluateWithScope(computed, scope)
+	end, debug.traceback)
+	endComputedEval(startedAt)
+	if not ok then
+		error(result, 0)
+	end
+	return result
+end
+
+--[[
+	With SignalsRecoverAfterErrors, a computed that throws keeps the error and passes
+	it to the effects and computeds that track it, inside their own bodies. They stay
+	subscribed, so they run again once the computed works. Untracked reads behave as
+	they do without the flag.
+
+	Keeping the error takes a pcall, which loses the stack of the body. So the first
+	reader that would see the error runs the body once more without pcall, and later
+	readers get the kept error. `keepDepth` counts the bodies running under a pcall
+	here, where a stack would be lost anyway. It is put back rather than counted down,
+	so that it is right again after a stack overflow.
+]]
+type recompute<T> = (state: T, compare: boolean, isShowingFailure: boolean?) -> ()
+type failure = { err: any, compare: boolean, shown: boolean }
+
+-- Replaces a failure while the body runs again, so that a computed reading itself gets its last value
+local RETRYING: failure = { err = nil, compare = false, shown = true }
+
+local keepDepth = 0
+
+local function keepFailure<T>(recompute: recompute<T>, state: T, compare: boolean): failure?
+	local depth = keepDepth
+	keepDepth = depth + 1
+	local ok, err: any = pcall(recompute :: any, state, compare)
+	keepDepth = depth
+	return if ok then nil else { err = err, compare = compare, shown = false }
+end
+
+local function showFailure<T>(failure: failure, recompute: recompute<T>, state: T)
+	if failure == RETRYING then
+		return
+	end
+	if failure.shown or keepDepth > 0 then
+		error(failure.err, 0)
+	end
+	failure.shown = true
+	recompute(state, failure.compare, true)
+end
+
 local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, debugName: string?): getter<T>
 	local isInitialized = false
 	local isStale = false
 	local cachedVersion = 0
 	local absoluteVersion = 0
+	local failure: failure? = nil
 
 	local value: T
 	local sources: set<source>
@@ -493,32 +546,35 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 		return observer
 	end
 
-	local function evaluate(): T
-		if not hooksInstalled then
-			return evaluateWithScope(computed, scope)
+	local function recompute(_: any, compare: boolean, isShowingFailure: boolean?)
+		local newValue = if hooksInstalled
+			then evaluateComputedWithHooks(computed, scope)
+			else evaluateWithScope(computed, scope)
+		absoluteVersion = os.clock()
+		if compare and callUserSpace(isEqual, value, newValue) and not isShowingFailure then
+			return
 		end
-		local startedAt = beginComputedEval()
-		local ok, result = xpcall(function()
-			return evaluateWithScope(computed, scope)
-		end, debug.traceback)
-		endComputedEval(startedAt)
-		if not ok then
-			error(result, 0)
+		failure = nil
+		value = newValue
+		cachedVersion = absoluteVersion
+		if debugState then
+			debugState.version = absoluteVersion
+			debugState.value = value
 		end
-		return result
 	end
 
-	local function ensureInitialized()
+	local function ensureInitialized(isTracked: boolean)
 		if not isInitialized then
 			isInitialized = true
 			observers = createWeakSet({})
 			sources = {}
-			value = evaluate()
-			absoluteVersion = os.clock()
-			cachedVersion = absoluteVersion
-			if debugState then
-				debugState.version = absoluteVersion
-				debugState.value = value
+			if isTracked and SignalsRecoverAfterErrors then
+				failure = keepFailure(recompute, nil, false)
+				if failure then
+					cachedVersion = os.clock()
+				end
+			else
+				recompute(nil, false)
 			end
 		end
 	end
@@ -530,22 +586,26 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 		table.clear(sources)
 	end
 
-	local function flushNotifications()
+	local function flushNotifications(isTracked: boolean)
 		if isStale then
 			isStale = false
 			for parentSource in sources do
 				local newVersion = parentSource()
 				if newVersion > absoluteVersion then
 					disconnectSources()
-					local newValue = evaluate()
-					absoluteVersion = os.clock()
-					if not callUserSpace(isEqual, value, newValue) then
-						value = newValue
-						cachedVersion = absoluteVersion
-						if debugState then
-							debugState.version = absoluteVersion
-							debugState.value = value
+					-- Readers saw the error, so they run again even if the old value is back
+					local compare = failure == nil
+					if not compare then
+						failure = RETRYING
+					end
+					if isTracked and SignalsRecoverAfterErrors then
+						local newFailure = keepFailure(recompute, nil, compare)
+						if newFailure then
+							failure = newFailure
+							cachedVersion = os.clock()
 						end
+					else
+						recompute(nil, compare)
 					end
 					return
 				end
@@ -565,7 +625,7 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 			end
 			return 0
 		else
-			flushNotifications()
+			flushNotifications(true)
 			return cachedVersion
 		end
 	end
@@ -586,9 +646,16 @@ local function createComputed<T>(computed: (scope) -> T, equals: equals<T>?, deb
 	end
 
 	local function getter(requestor: scope | false | nil): T
-		ensureInitialized()
-		flushNotifications()
+		if not isInitialized then
+			ensureInitialized(if requestor then true else false)
+		end
+		if isStale then
+			flushNotifications(if requestor then true else false)
+		end
 		connectToScope(requestor)
+		if requestor and failure then
+			showFailure(failure, recompute, nil)
+		end
 		return value
 	end
 
@@ -645,6 +712,7 @@ local C_SCOPE = 9 -- nil until initialized (bound to this computed)
 local C_SOURCE = 10 -- nil until first downstream observer
 local C_EQUALS = 11 -- nil when defaultEquals
 local C_DEBUG_STATE = 12 -- nil unless showInternals
+local C_FAILURE = 13 -- nil unless the last evaluation threw
 
 local function notifyCompactComputedObservers(state: { any })
 	local observers = state[C_OBSERVERS]
@@ -663,7 +731,7 @@ local function markCompactComputedStale(state: { any })
 	end
 end
 
-local function evaluateCompactComputed(state: { any }): any
+local function recomputeCompactComputed(state: { any }, compare: boolean, isShowingFailure: boolean?)
 	local scope = state[C_SCOPE]
 	if scope == nil then
 		local obs = function()
@@ -677,37 +745,56 @@ local function evaluateCompactComputed(state: { any }): any
 		state[C_SCOPE] = scope
 	end
 	local computed = state[C_COMPUTED]
-	if not hooksInstalled then
-		return evaluateWithScope(computed, scope)
+	local newValue = if hooksInstalled
+		then evaluateComputedWithHooks(computed, scope)
+		else evaluateWithScope(computed, scope)
+	local now = os.clock()
+	state[C_ABS_VERSION] = now
+	if compare then
+		local customEquals = state[C_EQUALS]
+		local isSame = if customEquals == nil
+			then state[C_VALUE] == newValue
+			else callUserSpace(customEquals, state[C_VALUE], newValue)
+		if isSame and not isShowingFailure then
+			return
+		end
 	end
-	local startedAt = beginComputedEval()
-	local ok, result = xpcall(function()
-		return evaluateWithScope(computed, scope)
-	end, debug.traceback)
-	endComputedEval(startedAt)
-	if not ok then
-		error(result, 0)
+	if (isShowingFailure or not compare) and state[C_FAILURE] then
+		state[C_FAILURE] = nil
 	end
-	return result
+	state[C_VALUE] = newValue
+	state[C_CACHED_VERSION] = now
+	local debugState = state[C_DEBUG_STATE]
+	if debugState then
+		debugState.version = now
+		debugState.value = newValue
+	end
 end
 
-local function ensureCompactComputedInitialized(state: { any })
+local function recomputeCompactComputedForReader(state: { any }, compare: boolean)
+	-- Same as keepFailure, but one call less, because every update of a tracked computed comes through here
+	local depth = keepDepth
+	keepDepth = depth + 1
+	local ok, err: any = pcall(recomputeCompactComputed :: any, state, compare)
+	keepDepth = depth
+	if not ok then
+		state[C_FAILURE] = { err = err, compare = compare, shown = false }
+		state[C_CACHED_VERSION] = os.clock()
+	end
+end
+
+local function ensureCompactComputedInitialized(state: { any }, isTracked: boolean)
 	if state[C_ABS_VERSION] < 0 then
 		state[C_ABS_VERSION] = 0
-		local value = evaluateCompactComputed(state)
-		local now = os.clock()
-		state[C_VALUE] = value
-		state[C_ABS_VERSION] = now
-		state[C_CACHED_VERSION] = now
-		local debugState = state[C_DEBUG_STATE]
-		if debugState then
-			debugState.version = now
-			debugState.value = value
+		if isTracked and SignalsRecoverAfterErrors then
+			recomputeCompactComputedForReader(state, false)
+		else
+			recomputeCompactComputed(state, false)
 		end
 	end
 end
 
-local function flushCompactComputed(state: { any })
+local function flushCompactComputed(state: { any }, isTracked: boolean)
 	if not state[C_STALE] then
 		return
 	end
@@ -727,21 +814,15 @@ local function flushCompactComputed(state: { any })
 	end
 	if changed then
 		disconnectSourceSlot(state, C_SOURCES, state[C_OBSERVER])
-		local newValue = evaluateCompactComputed(state)
-		local now = os.clock()
-		state[C_ABS_VERSION] = now
-		local customEquals = state[C_EQUALS]
-		local isSame = if customEquals == nil
-			then state[C_VALUE] == newValue
-			else callUserSpace(customEquals, state[C_VALUE], newValue)
-		if not isSame then
-			state[C_VALUE] = newValue
-			state[C_CACHED_VERSION] = now
-			local debugState = state[C_DEBUG_STATE]
-			if debugState then
-				debugState.version = now
-				debugState.value = newValue
-			end
+		-- Readers saw the error, so they run again even if the old value is back
+		local compare = state[C_FAILURE] == nil
+		if not compare then
+			state[C_FAILURE] = RETRYING
+		end
+		if isTracked and SignalsRecoverAfterErrors then
+			recomputeCompactComputedForReader(state, compare)
+		else
+			recomputeCompactComputed(state, compare)
 		end
 		return
 	end
@@ -781,7 +862,7 @@ local function compactComputedSource(state: { any }): source
 			end
 			return 0
 		else
-			flushCompactComputed(state)
+			flushCompactComputed(state, true)
 			return state[C_CACHED_VERSION]
 		end
 	end
@@ -812,9 +893,9 @@ local function createCompactComputed<T>(computed: (scope) -> T, equals: equals<T
 
 	local function getter(requestor: scope | false | nil): T
 		if state[C_ABS_VERSION] < 0 then
-			ensureCompactComputedInitialized(state)
+			ensureCompactComputedInitialized(state, if requestor then true else false)
 		elseif state[C_STALE] then
-			flushCompactComputed(state)
+			flushCompactComputed(state, if requestor then true else false)
 		end
 		if requestor then
 			local childObserver = requestor(state[C_SOURCE] or compactComputedSource(state))
@@ -823,6 +904,9 @@ local function createCompactComputed<T>(computed: (scope) -> T, equals: equals<T
 			end
 		elseif requestor == nil and warnScopelessReads and activeEvaluationDepth > 0 then
 			connectCompactComputedToScope(state, nil)
+		end
+		if requestor and state[C_FAILURE] then
+			showFailure(state[C_FAILURE], recomputeCompactComputed, state)
 		end
 		return state[C_VALUE]
 	end
